@@ -1,13 +1,13 @@
 name: astrbot_plugin_dst
 display_name: 饥荒助手
-short_desc: 监测饥荒联机版服务器状态与玩家进出，并检索物品、玩家 ID 和控制台指令。
+short_desc: 监测一个或多个饥荒联机版服务器状态与玩家进出，查看当前在线人员。
 desc: |
   通过 Klei 公共大厅轮询自家饥荒联机版（DST）服务器，推送上线/离线和玩家进出；
-  支持本服玩家 KU_、物品 prefab、控制台指令检索。不展示 SteamID。
-version: 1.3.2
+  支持查看房间状态、直连代码和当前在线玩家。不展示 SteamID。
+version: 1.6.0
 author: Kur0Ai1uro
 repo: https://github.com/Kur0Ai1uro/astrbot_plugin_dstmanager
-astrbot_version: ">=4.0.0"
+astrbot_version: ">=4.10.4"
 tags:
   - dst
   - dontstarve

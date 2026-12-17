@@ -15,8 +15,59 @@
   "server_port": {
     "description": "服务器端口（可选）",
     "type": "int",
-    "hint": "专用服务器 Master 端口，不是 Steam 查询端口。填 0 表示不按端口过滤。",
+    "hint": "玩家连接房间用的公开游戏端口（自定义端口填这个），不是分片同步端口，也不是 Steam 查询端口。填 0 不按端口过滤。",
     "default": 0
+  },
+  "extra_servers": {
+    "description": "更多服务器（可选）",
+    "type": "template_list",
+    "hint": "同时监测其他房间。每一项填房间名或 IP；地区和平台留空时沿用上面的设置，Token 不继承。",
+    "default": [],
+    "templates": {
+      "server": {
+        "name": "服务器",
+        "hint": "一个要监测的房间。",
+        "items": {
+          "name": {
+            "description": "房间名（可选）",
+            "type": "string",
+            "hint": "大厅里显示的房间名，支持包含匹配。只填 IP 时这里可以留空。",
+            "default": ""
+          },
+          "ip": {
+            "description": "服务器 IP（可选）",
+            "type": "string",
+            "hint": "同一 IP 上有多个房间时，配合不同的端口区分。",
+            "default": ""
+          },
+          "port": {
+            "description": "公开游戏端口（可选）",
+            "type": "int",
+            "hint": "玩家连接用的公开端口。填 0 不按端口过滤。",
+            "default": 0
+          },
+          "token": {
+            "description": "Klei Token（可选）",
+            "type": "string",
+            "secret": true,
+            "hint": "这个房间集群的 cluster_token.txt。不填只能看人数和季节。",
+            "default": ""
+          },
+          "region": {
+            "description": "大厅地区（可选）",
+            "type": "string",
+            "hint": "留空沿用上面的全局地区，可填 auto。",
+            "default": ""
+          },
+          "platform": {
+            "description": "平台（可选）",
+            "type": "string",
+            "hint": "留空沿用上面的全局平台。Steam 联机填 Steam，WeGame 填 Rail。",
+            "default": ""
+          }
+        }
+      }
+    }
   },
   "region": {
     "description": "大厅地区",

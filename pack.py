@@ -25,6 +25,7 @@ INCLUDE_FILES = [
     "dst/monitor.py",
     "dst/search.py",
     "dst/store.py",
+    "dst/targets.py",
 ]
 
 

@@ -128,7 +128,15 @@ class LobbyClient:
             self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
-    async def fetch_list(self, region: str, platform: str) -> list[LobbyServer]:
+    async def fetch_list(
+        self,
+        region: str,
+        platform: str,
+        cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
+    ) -> list[LobbyServer]:
+        cache_key = (region, platform)
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
         url = LIST_URL.format(region=region, platform=platform)
         raw: bytes | None = None
         last_exc: BaseException | None = None
@@ -164,6 +172,8 @@ class LobbyClient:
         for item in rows:
             if isinstance(item, dict):
                 servers.append(_server_from_list_item(item, region, platform))
+        if cache is not None:
+            cache[cache_key] = servers
         return servers
 
     async def fetch_details(
@@ -232,6 +242,7 @@ class LobbyClient:
         name: str,
         ip: str = "",
         port: int = 0,
+        cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
     ) -> tuple[list[LobbyServer], str]:
         """返回 (匹配结果, 实际查询到的地区)。"""
         name = name.strip()
@@ -244,7 +255,7 @@ class LobbyClient:
         fetched_any = False
         for current in regions:
             try:
-                servers = await self.fetch_list(current, platform)
+                servers = await self.fetch_list(current, platform, cache=cache)
             except LobbyError as exc:
                 last_error = exc
                 logger.warning(f"查询大厅 {current} 失败：{exc}")
@@ -259,7 +270,7 @@ class LobbyClient:
                 if current == region:
                     continue
                 try:
-                    servers = await self.fetch_list(current, platform)
+                    servers = await self.fetch_list(current, platform, cache=cache)
                 except LobbyError as exc:
                     last_error = exc
                     logger.warning(f"查询大厅 {current} 失败：{exc}")

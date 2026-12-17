@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,6 +18,7 @@ from .lobby import (
     apply_details,
 )
 from .store import PluginStore, format_local_time
+from .targets import Target, parse_targets
 
 
 @dataclass
@@ -41,6 +43,21 @@ class Snapshot:
     connected: int = 0
 
 
+@dataclass
+class FetchResult:
+    """一次按需查询或轮询取数的结果。"""
+
+    server: LobbyServer | None = None
+    region: str = ""
+    extra_matches: int = 0
+    error: str = ""
+    token_warning: str = ""
+    not_found: bool = False
+
+
+LobbyCache = dict[tuple[str, str], list[LobbyServer]]
+
+
 # 角色没读到时最多等几轮再推“进入”。45 秒一轮，默认再等两轮。
 JOIN_PREFAB_WAIT_POLLS = 3
 # 连续几轮没看到才推“离开”。留一轮余量，避免大厅闪断造成离开后又进入。
@@ -58,56 +75,23 @@ class ServerMonitor:
         self.last_ok_at = 0.0
         self.last_extra_matches = 0
 
-    async def poll(self, config: dict[str, Any], client: LobbyClient) -> list[str]:
-        name = str(config.get("server_name") or "").strip()
-        if not name and not str(config.get("server_ip") or "").strip():
-            self.last_error = "未配置房间名或 IP，监测已暂停。"
-            return []
-
-        try:
-            matched, region = await client.find_servers(
-                region=str(config.get("region") or "ap-east-1"),
-                platform=str(config.get("platform") or "Steam"),
-                name=name,
-                ip=str(config.get("server_ip") or "").strip(),
-                port=int(config.get("server_port") or 0),
-            )
-        except LobbyError as exc:
-            self.last_error = str(exc)
-            logger.warning(f"大厅查询失败：{exc}")
-            return []
-
+    async def poll(
+        self,
+        target: Target,
+        client: LobbyClient,
+        config: dict[str, Any],
+        cache: LobbyCache | None = None,
+    ) -> list[str]:
+        result = await self.refresh(target, client, cache=cache)
         messages: list[str] = []
-        if not matched:
-            messages.extend(self._mark_missing(config))
-            self.last_error = "大厅里没找到匹配的房间。请核对房间名、地区和平台。"
+        if result.server is None:
+            if result.not_found:
+                messages.extend(self._mark_missing(config))
             return self._after_poll(messages)
 
-        self.last_extra_matches = max(0, len(matched) - 1)
-        if len(matched) > 1:
-            logger.info(
-                f"匹配到 {len(matched)} 个房间，使用「{matched[0].name}」。"
-                "可填写 IP/端口以精确匹配。"
-            )
-        server = matched[0]
-        server.region = region or server.region
-        token = str(config.get("klei_token") or "").strip()
-        self.last_token_warning = ""
-        roster_ok = False
-        if token and server.row_id:
-            try:
-                details = await client.fetch_details(server.region, server.row_id, token)
-                apply_details(server, details)
-                roster_ok = server.roster_known
-                self.store.enrich_players(server.players)
-            except LobbyError as exc:
-                self.last_token_warning = str(exc)
-                logger.warning(f"读取房间详情失败：{exc}")
-        elif not token:
-            self.last_token_warning = "未配置 Token，无法显示玩家详情和谁进谁出。"
-
+        server = result.server
         joined, left, messages = self._mark_found(
-            config, server, roster_ok=roster_ok
+            config, server, roster_ok=server.roster_known
         )
         pending_keys = set(self.snapshot.pending)
         settled_players = [
@@ -120,12 +104,79 @@ class ServerMonitor:
                 await self.store.record_players(settled_players, joined=None)
         elif settled_players:
             await self.store.record_players(settled_players, joined=None)
-        self.last_error = ""
-        self.last_ok_at = time.monotonic()
         return self._after_poll(messages)
 
+    async def refresh(
+        self,
+        target: Target,
+        client: LobbyClient,
+        cache: LobbyCache | None = None,
+    ) -> FetchResult:
+        """读取大厅并更新房间缓存，不比较快照、不产生推送。"""
+        try:
+            matched, region = await client.find_servers(
+                region=target.region,
+                platform=target.platform,
+                name=target.name,
+                ip=target.ip,
+                port=target.port,
+                cache=cache,
+            )
+        except LobbyError as exc:
+            self.last_error = str(exc)
+            logger.warning(f"大厅查询失败：{exc}")
+            return FetchResult(
+                error=self.last_error, token_warning=self.last_token_warning
+            )
+
+        if not matched:
+            self.last_error = "大厅里没找到匹配的房间。请核对房间名、地区和平台。"
+            return FetchResult(
+                error=self.last_error,
+                token_warning=self.last_token_warning,
+                not_found=True,
+            )
+
+        if len(matched) > 1:
+            logger.info(
+                f"匹配到 {len(matched)} 个房间，使用「{matched[0].name}」。"
+                "可填写 IP/端口以精确匹配。"
+            )
+        # 列表会在同一轮被其他房间共用，详情只能改这一份副本。
+        server = copy.deepcopy(matched[0])
+        server.region = region or server.region
+        self.last_token_warning = ""
+        if target.token and server.row_id:
+            try:
+                details = await client.fetch_details(
+                    server.region, server.row_id, target.token
+                )
+                apply_details(server, details)
+                self.store.enrich_players(server.players)
+            except LobbyError as exc:
+                self.last_token_warning = str(exc)
+                logger.warning(f"读取房间详情失败：{exc}")
+        elif not target.token:
+            self.last_token_warning = "未配置 Token，无法显示玩家详情和谁进谁出。"
+
+        self.last_server = server
+        self.last_extra_matches = max(0, len(matched) - 1)
+        self.last_ok_at = time.monotonic()
+        self.last_error = ""
+        return FetchResult(
+            server=server,
+            region=region,
+            extra_matches=self.last_extra_matches,
+            token_warning=self.last_token_warning,
+        )
+
     def snapshot_fresh(self, interval: float) -> bool:
-        if not self.last_server or not self.snapshot.found or not self.last_ok_at:
+        if (
+            not self.last_server
+            or not self.snapshot.found
+            or not self.last_ok_at
+            or self.last_error
+        ):
             return False
         return time.monotonic() - self.last_ok_at <= interval
 
@@ -295,23 +346,12 @@ class ServerMonitor:
 
             if joined or left or brief:
                 chunk: list[str] = []
-                missing_ku: list[str] = []
                 for player in joined:
                     chunk.append(_join_leave_line(server, player, joined=True))
-                    if not (player.userid or "").startswith("KU_"):
-                        missing_ku.append(player.name or "未知")
                 for player in left:
                     chunk.append(_join_leave_line(server, player, joined=False))
                 for player in brief:
                     chunk.append(_brief_visit_line(server, player))
-                    if not (player.userid or "").startswith("KU_"):
-                        missing_ku.append(player.name or "未知")
-                if missing_ku:
-                    names = "、".join(md_escape(name) for name in missing_ku)
-                    sample = missing_ku[0]
-                    chunk.append(
-                        f"{names} 尚未录入 KU_。录入：`/饥荒新玩家 \"{sample}\" KU_xxxxxxxx`"
-                    )
                 if chunk:
                     chunk.extend(_online_digest(server))
                     messages.append("\n".join(chunk))
@@ -394,6 +434,89 @@ class ServerMonitor:
                 )
             )
         players[player.key] = player
+
+
+class MonitorCoordinator:
+    """管理多个房间，各自保留快照，共用一次大厅列表请求。"""
+
+    def __init__(self, store: PluginStore) -> None:
+        self.store = store
+        self.targets: list[Target] = []
+        self.monitors: dict[tuple[str, str, int], ServerMonitor] = {}
+
+    def sync(self, config: dict[str, Any]) -> list[Target]:
+        targets = parse_targets(config)
+        keys = {target.key for target in targets}
+        for key in list(self.monitors):
+            if key not in keys:
+                del self.monitors[key]
+        for target in targets:
+            if target.key not in self.monitors:
+                self.monitors[target.key] = ServerMonitor(self.store)
+        self.targets = targets
+        return targets
+
+    def enrich_cached(self) -> None:
+        for monitor in self.monitors.values():
+            if monitor.last_server and monitor.last_server.players:
+                self.store.enrich_players(monitor.last_server.players)
+
+    async def poll(
+        self, config: dict[str, Any], client: LobbyClient
+    ) -> list[str]:
+        targets = self.sync(config)
+        cache: LobbyCache = {}
+        messages: list[str] = []
+        many = len(targets) > 1
+        for target in targets:
+            monitor = self.monitors[target.key]
+            try:
+                texts = await monitor.poll(target, client, config, cache=cache)
+            except Exception as exc:
+                monitor.last_error = f"查询房间时出错：{exc}"
+                logger.exception(f"查询房间「{target.label}」异常：{exc}")
+                continue
+            if many:
+                texts = [tag_message(text, target.label) for text in texts]
+            messages.extend(texts)
+        return messages
+
+    async def refresh_many(
+        self,
+        targets: list[Target],
+        config: dict[str, Any],
+        client: LobbyClient,
+        cache: LobbyCache | None = None,
+    ) -> dict[tuple[str, str, int], FetchResult]:
+        interval = max(15, int(config.get("poll_interval") or 45))
+        shared = cache if cache is not None else {}
+        results: dict[tuple[str, str, int], FetchResult] = {}
+        for target in targets:
+            monitor = self.monitors.get(target.key)
+            if monitor is None:
+                monitor = ServerMonitor(self.store)
+                self.monitors[target.key] = monitor
+            if monitor.snapshot_fresh(interval):
+                results[target.key] = FetchResult(
+                    server=monitor.last_server,
+                    extra_matches=monitor.last_extra_matches,
+                    error=monitor.last_error,
+                    token_warning=monitor.last_token_warning,
+                )
+                continue
+            try:
+                result = await monitor.refresh(target, client, cache=shared)
+            except Exception as exc:
+                result = FetchResult(error=f"查询房间时出错：{exc}")
+                monitor.last_error = result.error
+                logger.exception(f"查询房间「{target.label}」异常：{exc}")
+            results[target.key] = result
+        return results
+
+
+def tag_message(text: str, label: str) -> str:
+    marker = "**[饥荒]**"
+    return text.replace(marker, f"**[饥荒·{md_escape(label)}]**")
 
 
 def _already_tracked(
@@ -594,6 +717,33 @@ def _join_leave_line(
     )
 
 
+def format_online_players(
+    server: LobbyServer | None,
+    *,
+    error: str = "",
+    token_warning: str = "",
+) -> str:
+    """只列出这个房间此刻在线的玩家。"""
+    if error and not server:
+        return f"**当前在线**\n\n{md_escape(error)}"
+    if not server:
+        return f"**当前在线**\n\n{md_escape(error or '还没有查到服务器。')}"
+
+    lines = [
+        f"**当前在线** · {server.player_count}/{server.max_connections or '?'}"
+    ]
+    players = server.real_players
+    if players:
+        lines.extend(["", format_player_table(players)])
+    elif server.player_count > 0:
+        lines.extend(["", f"在线 {server.player_count} 人，玩家名单暂不可用。"])
+    else:
+        lines.extend(["", "当前无人在线。"])
+    if token_warning:
+        lines.extend(["", md_escape(token_warning)])
+    return "\n".join(lines)
+
+
 def format_status(
     server: LobbyServer | None,
     *,
@@ -631,6 +781,12 @@ def format_status(
         flags.append("PvP")
     if flags:
         lines.append(" · ".join(flags))
+    if server.addr or server.port:
+        endpoint = f"{server.addr or '?'}:{server.port or '?'}"
+        lines.append(f"大厅公布地址：`{_md_cell(endpoint)}`")
+    if server.addr and server.port:
+        direct = f'c_connect("{server.addr}",{server.port})'
+        lines.append(f"直连代码：`{_md_cell(direct)}`")
     if extra_matches > 0:
         lines.append(f"另匹配到 {extra_matches} 个同名房间，已显示第一个")
     if token_warning:
