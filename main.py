@@ -30,7 +30,7 @@ except ImportError:  # AstrBot 把插件当包加载时
     "astrbot_plugin_dst",
     "Kur0Ai1uro",
     "饥荒联机版助手：大厅监测、玩家进出推送",
-    "1.6.0",
+    "1.7.0",
 )
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -107,16 +107,15 @@ class Main(Star):
         return (first or raw).strip()
 
     async def _query_selected(self, event: AstrMessageEvent, first: str, command: str):
-        targets = self.monitor.sync(self.config)
-        if not targets:
-            return [], [], {}, "请先在 AstrBot 插件配置里填写房间名（或 IP）。"
-        try:
-            selected = select_targets(targets, self._selector(event, first, command))
-        except TargetError as exc:
-            return targets, [], {}, str(exc)
         client = await self._ensure_client()
-        results = await self.monitor.refresh_many(selected, self.config, client)
-        return targets, selected, results, ""
+        rooms, error = await self.monitor.query(self.config, client)
+        if error:
+            return rooms, [], error
+        try:
+            selected = select_targets(rooms, self._selector(event, first, command))
+        except TargetError as exc:
+            return rooms, [], str(exc)
+        return rooms, selected, ""
 
     def _section(self, label: str, text: str, show_label: bool) -> str:
         if not show_label:
@@ -126,42 +125,37 @@ class Main(Star):
     @filter.command("饥荒状态")
     async def cmd_status(self, event: AstrMessageEvent, room: str = ""):
         """查看房间状态与当前在线"""
-        targets, selected, results, error = await self._query_selected(
+        rooms, selected, error = await self._query_selected(
             event, room, "饥荒状态"
         )
         if error:
             yield self._md(event, f"**无法查询**\n\n{md_escape(error)}")
             return
         sections = []
-        for target in selected:
-            result = results[target.key]
+        for view in selected:
             text = format_status(
-                result.server,
-                error=result.error,
-                token_warning=result.token_warning,
-                extra_matches=result.extra_matches,
+                view.server,
+                token_warning=view.token_warning,
             )
-            sections.append(self._section(target.label, text, len(targets) > 1))
+            sections.append(self._section(view.label, text, len(rooms) > 1))
         yield self._md(event, "\n\n".join(sections))
 
     @filter.command("饥荒玩家")
     async def cmd_players(self, event: AstrMessageEvent, room: str = ""):
         """查看当前房间在线人员"""
-        targets, selected, results, error = await self._query_selected(
+        rooms, selected, error = await self._query_selected(
             event, room, "饥荒玩家"
         )
         if error:
             yield self._md(event, f"**无法查询**\n\n{md_escape(error)}")
             return
         sections = []
-        for target in selected:
-            result = results[target.key]
+        for view in selected:
             text = format_online_players(
-                result.server,
-                error=result.error,
-                token_warning=result.token_warning,
+                view.server,
+                token_warning=view.token_warning,
             )
-            sections.append(self._section(target.label, text, len(targets) > 1))
+            sections.append(self._section(view.label, text, len(rooms) > 1))
         yield self._md(event, "\n\n".join(sections))
 
     @filter.permission_type(filter.PermissionType.ADMIN)

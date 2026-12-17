@@ -1,43 +1,51 @@
 {
+  "match_mode": {
+    "description": "匹配模式",
+    "type": "string",
+    "hint": "全局模式，对主房间和「更多服务器」都生效。名称模糊查询：只看房间名；IP 配置：只看 IP（可加端口）；混合模式：房间名和 IP 必须同时匹配。所有匹配到的房间都会监测，重复房间自动去重。",
+    "options": ["name", "ip", "mixed"],
+    "labels": ["名称模糊查询", "IP 配置", "混合模式（名称 + IP）"],
+    "default": "name"
+  },
   "server_name": {
     "description": "房间名称",
     "type": "string",
-    "hint": "大厅里显示的房间名，支持包含匹配。例如填「早八」就能匹配「早八的世界」。",
+    "hint": "大厅里显示的房间名，支持包含匹配。例如填「早八」就能匹配「早八的世界」。名称模糊查询和混合模式必填，IP 配置模式忽略此项。",
     "obvious_hint": true,
     "default": ""
   },
   "server_ip": {
     "description": "服务器 IP（可选）",
     "type": "string",
-    "hint": "云服务器公网 IP。房间名容易撞车时用来精确匹配。",
+    "hint": "云服务器公网 IP。名称模糊查询模式忽略此项；IP 配置和混合模式必填。",
     "default": ""
   },
   "server_port": {
     "description": "服务器端口（可选）",
     "type": "int",
-    "hint": "玩家连接房间用的公开游戏端口（自定义端口填这个），不是分片同步端口，也不是 Steam 查询端口。填 0 不按端口过滤。",
+    "hint": "玩家连接房间用的公开游戏端口（自定义端口填这个），不是分片同步端口，也不是 Steam 查询端口。填 0 不按端口过滤。IP 配置和混合模式下可用。",
     "default": 0
   },
   "extra_servers": {
     "description": "更多服务器（可选）",
     "type": "template_list",
-    "hint": "同时监测其他房间。每一项填房间名或 IP；地区和平台留空时沿用上面的设置，Token 不继承。",
+    "hint": "同时监测其他房间。每一项按全局匹配模式填写；地区和平台留空时沿用上面的设置，Token 不继承。匹配到多个房间时会全部监测并自动去重。",
     "default": [],
     "templates": {
       "server": {
         "name": "服务器",
-        "hint": "一个要监测的房间。",
+        "hint": "一个匹配规则，按全局匹配模式生效。",
         "items": {
           "name": {
             "description": "房间名（可选）",
             "type": "string",
-            "hint": "大厅里显示的房间名，支持包含匹配。只填 IP 时这里可以留空。",
+            "hint": "大厅里显示的房间名，支持包含匹配。名称模糊查询和混合模式必填，IP 配置模式忽略此项。",
             "default": ""
           },
           "ip": {
             "description": "服务器 IP（可选）",
             "type": "string",
-            "hint": "同一 IP 上有多个房间时，配合不同的端口区分。",
+            "hint": "IP 配置和混合模式必填。同一 IP 上有多个房间时，配合不同的端口区分。",
             "default": ""
           },
           "port": {

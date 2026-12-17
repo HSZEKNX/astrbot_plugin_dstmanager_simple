@@ -286,6 +286,49 @@ class LobbyClient:
             raise last_error
         return [], region if region != "auto" else ""
 
+    async def find_all_servers(
+        self,
+        *,
+        region: str,
+        platform: str,
+        name: str,
+        ip: str = "",
+        port: int = 0,
+        mode: str = "auto",
+        cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
+    ) -> tuple[list[LobbyServer], str]:
+        """按模式找出所有匹配房间；auto 地区会汇总所有地区。"""
+        name = name.strip()
+        ip = ip.strip()
+        regions = list(REGIONS) if region == "auto" else [region] + [
+            item for item in REGIONS if item != region
+        ]
+        collected: list[LobbyServer] = []
+        last_error: Exception | None = None
+        fetched_any = False
+        for current in regions:
+            try:
+                servers = await self.fetch_list(current, platform, cache=cache)
+            except LobbyError as exc:
+                last_error = exc
+                logger.warning(f"查询大厅 {current} 失败：{exc}")
+                continue
+            fetched_any = True
+            matched = match_servers(
+                servers, name=name, ip=ip, port=port, mode=mode
+            )
+            if not matched:
+                continue
+            if region != "auto" and current != region:
+                # 指定地区没找到才回退其他地区，回退时保持原来的查找范围。
+                return matched, current
+            collected.extend(matched)
+            if region != "auto":
+                return collected, current
+        if not fetched_any and last_error is not None:
+            raise last_error
+        return collected, region if region != "auto" else ""
+
 
 def match_servers(
     servers: list[LobbyServer],
@@ -293,8 +336,33 @@ def match_servers(
     name: str,
     ip: str = "",
     port: int = 0,
+    mode: str = "auto",
 ) -> list[LobbyServer]:
     name_l = name.lower().strip()
+    ip = ip.strip()
+    if mode == "name":
+        if not name_l:
+            return []
+        return [s for s in servers if name_l in (s.name or "").lower()]
+    if mode == "ip":
+        if not ip:
+            return []
+        return [
+            s
+            for s in servers
+            if s.addr == ip and (not port or s.port == port)
+        ]
+    if mode == "mixed":
+        if not name_l or not ip:
+            return []
+        return [
+            s
+            for s in servers
+            if s.addr == ip
+            and (not port or s.port == port)
+            and name_l in (s.name or "").lower()
+        ]
+
     results: list[LobbyServer] = []
     for server in servers:
         if ip and server.addr != ip:
