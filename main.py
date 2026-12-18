@@ -26,11 +26,30 @@ except ImportError:  # AstrBot 把插件当包加载时
     from .dst.targets import TargetError, select_targets
 
 
+HELP_MARKDOWN = """**饥荒助手**
+
+| 指令 | 权限 | 说明 |
+| --- | --- | --- |
+| `/帮助`、`/dst_help` | 所有人 | 显示本说明 |
+| `/饥荒状态`、`/dst_status` | 所有人 | 房间状态、当前在线、连接地址和直连代码 |
+| `/饥荒玩家`、`/dst_players` | 所有人 | 只查看当前在线人员 |
+| `/饥荒订阅`、`/dst_subscribe` | 管理员 | 订阅当前群或私聊的进出推送 |
+| `/饥荒取消订阅`、`/dst_unsubscribe` | 管理员 | 取消当前会话推送 |
+
+多房间时，`/饥荒状态` 和 `/饥荒玩家` 可追加序号、房间名或 IP；不填则查看全部房间。
+"""
+
+_QUERY_COMMAND_ALIASES = {
+    "饥荒状态": ("饥荒状态", "dst_status"),
+    "饥荒玩家": ("饥荒玩家", "dst_players"),
+}
+
+
 @register(
     "astrbot_plugin_dst",
     "Kur0Ai1uro",
     "饥荒联机版助手：大厅监测、玩家进出推送",
-    "1.7.0",
+    "1.7.1",
 )
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -102,8 +121,9 @@ class Main(Star):
     def _selector(self, event: AstrMessageEvent, first: str, command: str) -> str:
         raw = (getattr(event, "message_str", "") or "").strip()
         raw = raw.lstrip("/／").strip()
-        if raw.startswith(command):
-            return raw[len(command) :].strip() or (first or "").strip()
+        for prefix in _QUERY_COMMAND_ALIASES.get(command, (command,)):
+            if raw.startswith(prefix):
+                return raw[len(prefix) :].strip() or (first or "").strip()
         return (first or raw).strip()
 
     async def _query_selected(self, event: AstrMessageEvent, first: str, command: str):
@@ -122,7 +142,12 @@ class Main(Star):
             return text
         return f"### {md_escape(label)}\n\n{text}"
 
-    @filter.command("饥荒状态")
+    @filter.command("帮助", alias={"饥荒帮助", "dst帮助", "dst_help"})
+    async def cmd_help(self, event: AstrMessageEvent):
+        """查看饥荒助手可用指令"""
+        yield self._md(event, HELP_MARKDOWN)
+
+    @filter.command("饥荒状态", alias={"dst_status"})
     async def cmd_status(self, event: AstrMessageEvent, room: str = ""):
         """查看房间状态与当前在线"""
         rooms, selected, error = await self._query_selected(
@@ -133,14 +158,15 @@ class Main(Star):
             return
         sections = []
         for view in selected:
-            text = format_status(
-                view.server,
-                token_warning=view.token_warning,
+            sections.append(
+                format_status(
+                    view.server,
+                    token_warning=view.token_warning,
+                )
             )
-            sections.append(self._section(view.label, text, len(rooms) > 1))
         yield self._md(event, "\n\n".join(sections))
 
-    @filter.command("饥荒玩家")
+    @filter.command("饥荒玩家", alias={"dst_players"})
     async def cmd_players(self, event: AstrMessageEvent, room: str = ""):
         """查看当前房间在线人员"""
         rooms, selected, error = await self._query_selected(
@@ -159,7 +185,7 @@ class Main(Star):
         yield self._md(event, "\n\n".join(sections))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("饥荒订阅")
+    @filter.command("饥荒订阅", alias={"dst_subscribe"})
     async def cmd_subscribe(self, event: AstrMessageEvent):
         """管理员：订阅本会话的进出推送"""
         status = await self.store.bind_subscription(
@@ -176,7 +202,7 @@ class Main(Star):
             yield self._md(event, "**已订阅**\n\n这个会话已经订阅过了。")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("饥荒取消订阅")
+    @filter.command("饥荒取消订阅", alias={"dst_unsubscribe"})
     async def cmd_unsubscribe(self, event: AstrMessageEvent):
         """管理员：取消当前群的推送"""
         removed = await self.store.remove_subscription(

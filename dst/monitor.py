@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import re
 from dataclasses import dataclass, field
@@ -18,7 +19,10 @@ from .lobby import (
     apply_details,
 )
 from .store import PluginStore, format_local_time
-from .targets import RuleKey, Target, match_mode, parse_targets
+from .targets import RuleKey, Target, TargetError, match_mode, parse_targets
+
+RULE_MATCH_CONCURRENCY = 8
+ROOM_DETAIL_CONCURRENCY = 8
 
 
 @dataclass
@@ -137,7 +141,7 @@ class ServerMonitor:
         if was_found and bool(config.get("notify_online_offline", True)):
             title = (self.last_server.name if self.last_server else "") or "目标房间"
             return [
-                f"**[饥荒]** 「{md_escape(title)}」**已离开大厅**（可能关服、重启或未公开）。"
+                f"**[饥荒]** 「{md_escape(title)}」**已下线**（可能关服、重启或未公开）。"
             ]
         return []
 
@@ -163,16 +167,11 @@ class ServerMonitor:
 
         if not roster_ok:
             if just_online and notify_online:
-                appear = [
-                    f"**[饥荒]** 「{md_escape(server.name)}」**已出现在大厅**"
-                    f"（{server.player_count}/{server.max_connections or '?'}）。"
-                ]
-                appear.extend(_online_digest(server))
-                messages.append("\n".join(appear))
+                messages.append(_online_appearance(server))
             elif not just_online and notify_join and prev.connected != server.player_count:
                 hint = ""
                 if self.last_token_warning:
-                    hint = f"；{self.last_token_warning}"
+                    hint = "；仅人数"
                 messages.append(
                     f"**[饥荒]** 在线人数 **{prev.connected} → {server.player_count}**"
                     f"（{server.player_count}/{server.max_connections or '?'}{hint}）"
@@ -192,12 +191,7 @@ class ServerMonitor:
 
         if just_online:
             if notify_online:
-                appear = [
-                    f"**[饥荒]** 「{md_escape(server.name)}」**已出现在大厅**"
-                    f"（{server.player_count}/{server.max_connections or '?'}）。"
-                ]
-                appear.extend(_online_digest(server))
-                messages.append("\n".join(appear))
+                messages.append(_online_appearance(server))
             self.last_server = server
             self.snapshot = Snapshot(
                 found=True,
@@ -297,7 +291,7 @@ class ServerMonitor:
                 if old_count != new_count:
                     hint = ""
                     if self.last_token_warning:
-                        hint = "；未配置有效 Token，只能看到人数"
+                        hint = "；仅人数"
                     messages.append(
                         f"**[饥荒]** 在线人数 **{old_count} → {new_count}**"
                         f"（{new_count}/{server.max_connections or '?'}{hint}）"
@@ -430,10 +424,10 @@ def _label_rooms(rooms: list[ResolvedRoom]) -> None:
 def _missing_targets_message(config: dict[str, Any]) -> str:
     mode = match_mode(config.get("match_mode"))
     if mode == "ip":
-        return "当前是 IP 配置模式，请至少填写服务器 IP。"
+        return "当前是 IP 配置模式，请在「服务器列表」中至少添加一项并填写服务器 IP。"
     if mode == "mixed":
-        return "当前是混合模式，请同时填写房间名和服务器 IP。"
-    return "当前是名称模糊查询模式，请至少填写房间名。"
+        return "当前是混合模式，请在「服务器列表」中至少添加一项，并同时填写房间名和服务器 IP。"
+    return "当前是名称模糊查询模式，请在「服务器列表」中至少添加一项并填写房间名。"
 
 
 class MonitorCoordinator:
@@ -460,21 +454,34 @@ class MonitorCoordinator:
         rule_matches: dict[RuleKey, set[str]] = {}
         failed: set[RuleKey] = set()
         errors: list[str] = []
-        for target in targets:
-            try:
-                matched, _ = await client.find_all_servers(
-                    region=target.region,
-                    platform=target.platform,
-                    name=target.name,
-                    ip=target.ip,
-                    port=target.port,
-                    mode=target.mode,
-                    cache=cache,
-                )
-            except LobbyError as exc:
+        semaphore = asyncio.Semaphore(RULE_MATCH_CONCURRENCY)
+
+        async def match_target(
+            target: Target,
+        ) -> tuple[Target, list[LobbyServer], str]:
+            async with semaphore:
+                try:
+                    matched, _ = await client.find_all_servers(
+                        region=target.region,
+                        platform=target.platform,
+                        name=target.name,
+                        ip=target.ip,
+                        port=target.port,
+                        mode=target.mode,
+                        cache=cache,
+                    )
+                except LobbyError as exc:
+                    return target, [], str(exc)
+            return target, matched, ""
+
+        results = await asyncio.gather(
+            *(match_target(target) for target in targets)
+        )
+        for target, matched, error in results:
+            if error:
                 failed.add(target.key)
-                errors.append(str(exc))
-                logger.warning(f"大厅查询失败：{exc}")
+                errors.append(error)
+                logger.warning(f"大厅查询失败：{error}")
                 continue
             keys: set[str] = set()
             for server in matched:
@@ -513,29 +520,45 @@ class MonitorCoordinator:
     async def query(
         self, config: dict[str, Any], client: LobbyClient
     ) -> tuple[list[RoomView], str]:
-        targets = parse_targets(config)
+        try:
+            targets = parse_targets(config)
+        except TargetError as exc:
+            return [], str(exc)
         if not targets:
             return [], _missing_targets_message(config)
         cache: LobbyCache = {}
         rooms, _, _, errors = await self._discover(targets, client, cache)
-        views: list[RoomView] = []
-        for room in rooms:
-            try:
-                result = await load_server_details(
-                    room.server, room.token, client, self.store
-                )
-            except Exception as exc:
-                logger.exception(f"读取房间「{room.label}」异常：{exc}")
-                errors.append(str(exc))
-                continue
-            views.append(
+        semaphore = asyncio.Semaphore(ROOM_DETAIL_CONCURRENCY)
+
+        async def load_view(
+            room: ResolvedRoom,
+        ) -> tuple[RoomView | None, str]:
+            async with semaphore:
+                try:
+                    result = await load_server_details(
+                        room.server, room.token, client, self.store
+                    )
+                except Exception as exc:
+                    logger.exception(f"读取房间「{room.label}」异常：{exc}")
+                    return None, str(exc)
+            return (
                 RoomView(
                     key=room.key,
                     label=room.label,
                     server=result.server or room.server,
                     token_warning=result.token_warning,
-                )
+                ),
+                "",
             )
+
+        results = await asyncio.gather(*(load_view(room) for room in rooms))
+        views: list[RoomView] = []
+        for view, error in results:
+            if error:
+                errors.append(error)
+                continue
+            if view is not None:
+                views.append(view)
         if not views:
             if errors:
                 return [], errors[0]
@@ -545,7 +568,11 @@ class MonitorCoordinator:
     async def poll(
         self, config: dict[str, Any], client: LobbyClient
     ) -> list[str]:
-        targets = parse_targets(config)
+        try:
+            targets = parse_targets(config)
+        except TargetError as exc:
+            logger.warning(f"服务器配置有误，已暂停本轮监测：{exc}")
+            return []
         if not targets:
             self.rule_rooms.clear()
             self.monitors.clear()
@@ -596,23 +623,32 @@ class MonitorCoordinator:
                 texts = [tag_message(text, label) for text in texts]
             messages.extend(texts)
 
-        for room in rooms:
+        semaphore = asyncio.Semaphore(ROOM_DETAIL_CONCURRENCY)
+
+        async def update_room(room: ResolvedRoom) -> tuple[list[str], str]:
             monitor = self.monitors.get(room.key)
             if monitor is None:
                 monitor = ServerMonitor(self.store)
                 self.monitors[room.key] = monitor
             self.labels[room.key] = room.label
-            try:
-                result = await load_server_details(
-                    room.server, room.token, client, self.store
-                )
-                texts = await monitor.update(
-                    result.server or room.server,
-                    config,
-                    token_warning=result.token_warning,
-                )
-            except Exception as exc:
-                logger.exception(f"更新房间「{room.label}」异常：{exc}")
+            async with semaphore:
+                try:
+                    result = await load_server_details(
+                        room.server, room.token, client, self.store
+                    )
+                    texts = await monitor.update(
+                        result.server or room.server,
+                        config,
+                        token_warning=result.token_warning,
+                    )
+                except Exception as exc:
+                    logger.exception(f"更新房间「{room.label}」异常：{exc}")
+                    return [], str(exc)
+            return texts, ""
+
+        results = await asyncio.gather(*(update_room(room) for room in rooms))
+        for room, (texts, error) in zip(rooms, results):
+            if error:
                 continue
             if many:
                 texts = [tag_message(text, room.label) for text in texts]
@@ -733,14 +769,7 @@ def _assign_previous(
 
 
 def _brief_visit_line(server: LobbyServer, player: LobbyPlayer) -> str:
-    char = character_name(player.prefab)
-    pid = player.display_id()
-    name = md_escape(player.name or "未知玩家")
-    return (
-        f"**[饥荒]** {name} **进入后离开**"
-        f"（{md_escape(char)} / `{md_escape(pid)}`，"
-        f"{server.player_count}/{server.max_connections or '?'}）"
-    )
+    return f"**[饥荒]** {_player_identity(player)} **进入后离开**"
 
 
 def md_escape(text: str) -> str:
@@ -773,36 +802,46 @@ def _md_table(
     return "\n".join(lines)
 
 
-def format_player_table(players: list[LobbyPlayer]) -> str:
-    if not players:
-        return ""
-    lines = [
-        "| 序号 | 昵称 | 角色 | KU_ |",
-        "| ---: | --- | --- | --- |",
+def _player_identity(player: LobbyPlayer, prefab_fallback: str = "") -> str:
+    name = md_escape(player.name or "未知")
+    character = md_escape(character_name(prefab_fallback or player.prefab))
+    ku = player.display_id()
+    suffix = f"-{ku}" if ku != "-" else ""
+    return f"{name}({character}){suffix}"
+
+
+def _player_list_lines(players: list[LobbyPlayer]) -> list[str]:
+    return [
+        f"{index}. {_player_identity(player)}"
+        for index, player in enumerate(players, 1)
     ]
-    for i, player in enumerate(players, 1):
-        ku = player.display_id()
-        ku_cell = f"`{_md_cell(ku)}`" if ku != "-" else "-"
-        lines.append(
-            f"| {i} | {_md_cell(player.name or '未知')} | "
-            f"{_md_cell(character_name(player.prefab))} | {ku_cell} |"
-        )
+
+
+def _online_appearance(server: LobbyServer) -> str:
+    lines = [
+        f"**[饥荒]** 「{md_escape(server.name)}」**已上线**"
+        f"（{server.player_count}/{server.max_connections or '?'}）。"
+    ]
+    players = server.real_players
+    if players:
+        lines.append("")
+        lines.extend(_player_list_lines(players))
+    elif server.player_count > 0:
+        lines.append("玩家名单暂不可用")
     return "\n".join(lines)
 
 
 def _online_digest(server: LobbyServer) -> list[str]:
-    if not server.real_players:
+    players = server.real_players
+    if not players:
         if server.player_count > 0:
             return [
                 f"当前在线 {server.player_count}/{server.max_connections or '?'}"
-                "（玩家名单暂不可用）"
+                "（名单暂不可用）"
             ]
         return ["当前在线：无人"]
-    lines = [f"当前在线 {len(server.real_players)}/{server.max_connections or '?'}"]
-    table = format_player_table(server.real_players)
-    if table:
-        lines.append("")
-        lines.append(table)
+    lines = [f"当前在线 {len(players)}/{server.max_connections or '?'}", ""]
+    lines.extend(_player_list_lines(players))
     return lines
 
 
@@ -813,14 +852,7 @@ def _join_leave_line(
     prefab_fallback: str = "",
 ) -> str:
     action = "进入服务器" if joined else "离开服务器"
-    char = character_name(prefab_fallback or player.prefab)
-    pid = player.display_id()
-    name = md_escape(player.name or "未知玩家")
-    return (
-        f"**[饥荒]** {name} **{action}**"
-        f"（{md_escape(char)} / `{md_escape(pid)}`，"
-        f"{server.player_count}/{server.max_connections or '?'}）"
-    )
+    return f"**[饥荒]** {_player_identity(player, prefab_fallback)} **{action}**"
 
 
 def format_online_players(
@@ -840,7 +872,8 @@ def format_online_players(
     ]
     players = server.real_players
     if players:
-        lines.extend(["", format_player_table(players)])
+        lines.append("")
+        lines.extend(_player_list_lines(players))
     elif server.player_count > 0:
         lines.extend(["", f"在线 {server.player_count} 人，玩家名单暂不可用。"])
     else:
@@ -863,48 +896,54 @@ def format_status(
 
     progress = _day_suffix(server).strip("（）") or "-"
     shown_mode, shown_intent = status_mode_intent(server.mode, server.intent)
-    headers = ["模式"]
-    cells = [_md_cell(shown_mode)]
-    if shown_intent:
-        headers.append("倾向")
-        cells.append(_md_cell(shown_intent))
-    headers.extend(["季节", "进度"])
-    cells.extend([_md_cell(season_name(server.season)), _md_cell(progress)])
+    rows = [
+        ["人数", f"{server.player_count}/{server.max_connections or '?'}"],
+        ["模式", _md_cell(shown_mode)],
+    ]
+    if shown_intent and shown_intent != "未知":
+        rows.append(["倾向", _md_cell(shown_intent)])
+    rows.extend(
+        [
+            ["季节", _md_cell(season_name(server.season))],
+            ["进度", _md_cell(progress)],
+        ]
+    )
+
     lines = [
-        f"**{md_escape(server.name)}** · {server.player_count}/{server.max_connections or '?'}",
+        f"### {md_escape(server.name)}",
         "",
-        _md_table(headers, [cells]),
+        _md_table(["项目", "内容"], rows),
     ]
     flags: list[str] = []
     if server.paused:
         flags.append("已暂停")
     if server.has_password:
         flags.append("有密码")
-    if server.mods:
-        flags.append("有模组")
     if server.pvp:
         flags.append("PvP")
     if flags:
-        lines.append(" · ".join(flags))
-    if server.addr or server.port:
-        endpoint = f"{server.addr or '?'}:{server.port or '?'}"
-        lines.append(f"大厅公布地址：`{_md_cell(endpoint)}`")
+        lines.extend(["", " · ".join(flags)])
+
+    lines.extend(["", "**人员**", ""])
+    players = server.real_players
+    if players:
+        for player in players:
+            name = md_escape(player.name or "未知玩家")
+            ku = player.display_id()
+            lines.append(f"- {name}-{ku}" if ku != "-" else f"- {name}")
+    elif server.player_count > 0:
+        lines.append("名单暂不可用")
+    else:
+        lines.append("无")
+
     if server.addr and server.port:
         direct = f'c_connect("{server.addr}",{server.port})'
-        lines.append(f"直连代码：`{_md_cell(direct)}`")
+        lines.extend(["", f"> {direct}"])
+    elif server.addr or server.port:
+        endpoint = f"{server.addr or '?'}:{server.port or '?'}"
+        lines.extend(["", f"大厅公布地址：`{_md_cell(endpoint)}`"])
     if token_warning:
-        lines.append(md_escape(token_warning))
-    if server.real_players:
-        table = format_player_table(server.real_players)
-        if table:
-            lines.append("")
-            lines.append(table)
-    elif token_warning:
-        lines.append("暂无玩家详情")
-    elif server.player_count > 0:
-        lines.append(f"在线 {server.player_count} 人，玩家名单暂不可用")
-    else:
-        lines.append("当前无人在线")
+        lines.extend(["", md_escape(token_warning)])
     if error:
         lines.append(md_escape(error))
     return "\n".join(lines)

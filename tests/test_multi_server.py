@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ast
+import asyncio
+import json
 import sys
 import types
 import unittest
@@ -54,6 +57,10 @@ from dst.lobby import (  # noqa: E402
 )
 from dst.monitor import (  # noqa: E402
     MonitorCoordinator,
+    _brief_visit_line,
+    _join_leave_line,
+    _online_appearance,
+    _online_digest,
     format_online_players,
     format_status,
 )
@@ -77,6 +84,7 @@ class ListClient(LobbyClient):
         self.misses = 0
 
     async def fetch_list(self, region, platform, cache=None):
+        await asyncio.sleep(0)
         key = (region, platform)
         if cache is not None and key in cache:
             return cache[key]
@@ -113,15 +121,15 @@ def _player(name: str, ku: str) -> dict[str, str]:
 
 
 class TargetTests(unittest.TestCase):
-    def test_primary_and_extra_servers(self) -> None:
+    def test_server_list(self) -> None:
         config = {
-            "server_name": "早八",
-            "server_ip": "1.1.1.1",
-            "server_port": 18000,
-            "klei_token": "primary-token",
-            "region": "ap-east-1",
-            "platform": "Steam",
-            "extra_servers": [
+            "servers": [
+                {
+                    "name": "早八",
+                    "ip": "1.1.1.1",
+                    "port": 18000,
+                    "token": "primary-token",
+                },
                 {
                     "name": "夜猫",
                     "ip": "2.2.2.2",
@@ -132,10 +140,12 @@ class TargetTests(unittest.TestCase):
                     "name": "早八",
                     "ip": "1.1.1.1",
                     "port": 18000,
-                    "token": "duplicate",
+                    "token": "primary-token",
                 },
                 {"name": "", "ip": ""},
             ],
+            "region": "ap-east-1",
+            "platform": "Steam",
         }
         targets = parse_targets(config)
         self.assertEqual([target.label for target in targets], ["早八", "夜猫"])
@@ -143,40 +153,121 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(targets[1].region, "ap-east-1")
         self.assertEqual(targets[1].platform, "Steam")
 
-    def test_global_modes_require_different_fields(self) -> None:
-        base = {
+    def test_legacy_config_fallback(self) -> None:
+        config = {
             "server_name": "早八",
             "server_ip": "1.1.1.1",
             "server_port": 18000,
+            "klei_token": "primary-token",
+            "region": "ap-east-1",
+            "platform": "Steam",
+            "extra_servers": [{"name": "夜猫", "ip": "2.2.2.2"}],
+        }
+        targets = parse_targets(config)
+        self.assertEqual([target.label for target in targets], ["早八", "夜猫"])
+        self.assertEqual(targets[0].token, "primary-token")
+
+    def test_global_modes_require_different_fields(self) -> None:
+        base = {
+            "servers": [{"name": "早八", "ip": "1.1.1.1", "port": 18000}],
         }
         name_targets = parse_targets(dict(base, match_mode="name"))
         self.assertEqual(len(name_targets), 1)
         self.assertEqual(name_targets[0].mode, "name")
 
-        ip_targets = parse_targets(
-            dict(base, match_mode="ip", server_name="")
-        )
+        ip_targets = parse_targets(dict(base, match_mode="ip"))
         self.assertEqual(len(ip_targets), 1)
         self.assertEqual(ip_targets[0].mode, "ip")
         self.assertEqual(ip_targets[0].label, "1.1.1.1:18000")
-        self.assertEqual(parse_targets(dict(base, match_mode="ip", server_ip="")), [])
+        with self.assertRaises(TargetError):
+            parse_targets(
+                {
+                    "match_mode": "ip",
+                    "servers": [{"name": "早八"}],
+                }
+            )
 
-        self.assertEqual(
-            parse_targets(dict(base, match_mode="mixed", server_ip="")), []
-        )
-        self.assertEqual(
-            parse_targets(dict(base, match_mode="mixed", server_name="")), []
-        )
+        with self.assertRaises(TargetError):
+            parse_targets(
+                {
+                    "match_mode": "mixed",
+                    "servers": [{"name": "早八"}],
+                }
+            )
+        with self.assertRaises(TargetError):
+            parse_targets(
+                {
+                    "match_mode": "mixed",
+                    "servers": [{"ip": "1.1.1.1"}],
+                }
+            )
         mixed = parse_targets(dict(base, match_mode="mixed"))
         self.assertEqual(len(mixed), 1)
+
+    def test_mode_ignores_irrelevant_fields_when_deduplicating(self) -> None:
+        by_name = parse_targets(
+            {
+                "match_mode": "name",
+                "servers": [
+                    {"name": "早八", "ip": "1.1.1.1", "port": 18000},
+                    {"name": "早八", "ip": "2.2.2.2", "port": 19000},
+                ],
+            }
+        )
+        self.assertEqual(len(by_name), 1)
+
+        by_ip = parse_targets(
+            {
+                "match_mode": "ip",
+                "servers": [
+                    {"name": "旧名字", "ip": "1.1.1.1", "port": 18000},
+                    {"name": "新名字", "ip": "1.1.1.1", "port": 18000},
+                ],
+            }
+        )
+        self.assertEqual(len(by_ip), 1)
+
+    def test_same_rule_with_different_tokens_is_kept(self) -> None:
+        targets = parse_targets(
+            {
+                "match_mode": "name",
+                "servers": [
+                    {"name": "早八", "token": "token-a"},
+                    {"name": "早八", "token": "token-b"},
+                ],
+            }
+        )
+        self.assertEqual(len(targets), 2)
+        self.assertEqual({target.token for target in targets}, {"token-a", "token-b"})
+
+    def test_invalid_values_raise_clear_errors(self) -> None:
+        with self.assertRaises(TargetError):
+            parse_targets({"match_mode": "unknown", "servers": [{"name": "A"}]})
+        with self.assertRaises(TargetError):
+            parse_targets({"servers": [{"name": "早八", "region": "mars"}]})
+        with self.assertRaises(TargetError):
+            parse_targets({"servers": [{"name": "早八", "platform": "N64"}]})
+        with self.assertRaises(TargetError):
+            parse_targets(
+                {
+                    "match_mode": "mixed",
+                    "servers": [{"name": "早八", "ip": "1.1.1.1", "port": 70000}],
+                }
+            )
+        with self.assertRaises(TargetError):
+            parse_targets(
+                {
+                    "match_mode": "ip",
+                    "servers": [{"ip": "not-an-ip"}],
+                }
+            )
 
     def test_same_rule_in_different_regions_is_kept(self) -> None:
         targets = parse_targets(
             {
                 "match_mode": "name",
-                "server_name": "早八",
-                "region": "ap-east-1",
-                "extra_servers": [
+                "servers": [
+                    {"name": "早八", "region": "ap-east-1"},
                     {"name": "早八", "region": "ap-southeast-1"},
                 ],
             }
@@ -187,15 +278,59 @@ class TargetTests(unittest.TestCase):
     def test_select_by_index_or_name(self) -> None:
         targets = parse_targets(
             {
-                "server_name": "早八",
-                "server_ip": "1.1.1.1",
-                "extra_servers": [{"name": "夜猫", "ip": "2.2.2.2"}],
+                "servers": [
+                    {"name": "早八", "ip": "1.1.1.1"},
+                    {"name": "夜猫", "ip": "2.2.2.2"},
+                ],
             }
         )
         self.assertEqual(select_targets(targets, "2")[0].label, "夜猫")
         self.assertEqual(select_targets(targets, "夜")[0].label, "夜猫")
         with self.assertRaises(TargetError):
             select_targets(targets, "不存在")
+
+    def test_schema_uses_one_server_list_and_dropdowns(self) -> None:
+        schema = json.loads(
+            (ROOT / "_conf_schema.json").read_text(encoding="utf-8")
+        )
+        self.assertNotIn("server_name", schema)
+        self.assertNotIn("server_ip", schema)
+        self.assertNotIn("server_port", schema)
+        self.assertNotIn("klei_token", schema)
+        self.assertNotIn("extra_servers", schema)
+        self.assertEqual(schema["servers"]["type"], "template_list")
+        items = schema["servers"]["templates"]["server"]["items"]
+        self.assertIn("options", items["region"])
+        self.assertIn("options", items["platform"])
+        self.assertEqual(schema["match_mode"]["options"], ["name", "ip", "mixed"])
+
+
+class CommandAliasTests(unittest.TestCase):
+    def test_english_command_aliases_are_registered(self) -> None:
+        tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+        commands: dict[str, set[str]] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Attribute)
+                    and decorator.func.attr == "command"
+                    and decorator.args
+                ):
+                    continue
+                name = ast.literal_eval(decorator.args[0])
+                aliases: set[str] = set()
+                for keyword in decorator.keywords:
+                    if keyword.arg == "alias":
+                        aliases = set(ast.literal_eval(keyword.value))
+                commands[name] = aliases
+        self.assertIn("dst_status", commands["饥荒状态"])
+        self.assertIn("dst_help", commands["帮助"])
+        self.assertIn("dst_players", commands["饥荒玩家"])
+        self.assertIn("dst_subscribe", commands["饥荒订阅"])
+        self.assertIn("dst_unsubscribe", commands["饥荒取消订阅"])
 
 
 class LobbyTests(unittest.IsolatedAsyncioTestCase):
@@ -248,6 +383,28 @@ class LobbyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(a), 2)
         self.assertEqual(len(b), 1)
+        self.assertEqual(client.misses, 1)
+
+    async def test_concurrent_list_requests_share_cache(self) -> None:
+        client = ListClient()
+        cache = {}
+        results = await asyncio.gather(
+            client.find_all_servers(
+                region="ap-east-1",
+                platform="Steam",
+                name="A",
+                mode="name",
+                cache=cache,
+            ),
+            client.find_all_servers(
+                region="ap-east-1",
+                platform="Steam",
+                name="B",
+                mode="name",
+                cache=cache,
+            ),
+        )
+        self.assertEqual([len(rows) for rows, _ in results], [1, 1])
         self.assertEqual(client.misses, 1)
 
 
@@ -324,11 +481,11 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         ]
         config = dict(
             BASE_CONFIG,
-            server_name="246810",
-            server_ip="",
-            server_port=0,
-            klei_token="pds-g^KU_d^primary",
-            extra_servers=[
+            servers=[
+                {
+                    "name": "246810",
+                    "token": "pds-g^KU_d^primary",
+                },
                 {
                     "name": "246810",
                     "ip": "192.0.2.10",
@@ -340,7 +497,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
                     "port": 20999,
                     "token": "pds-g^KU_b^b",
                 },
-                # 与第一个规则匹配到同一批房间，应去重。
+                # 与第一个规则匹配到同一批房间，应在房间层面去重。
                 {
                     "name": "测试服",
                     "ip": "192.0.2.10",
@@ -374,6 +531,91 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
             coordinator.monitors["id:r2"].snapshot.players, {}
         )
 
+    async def test_rule_matching_runs_concurrently(self) -> None:
+        class ConcurrentClient(FakeClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.active = 0
+                self.max_active = 0
+
+            async def find_all_servers(self, **kwargs):
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                try:
+                    await asyncio.sleep(0.01)
+                    return await super().find_all_servers(**kwargs)
+                finally:
+                    self.active -= 1
+
+        client = ConcurrentClient([_server("r1", "A"), _server("r2", "B")])
+        coordinator = MonitorCoordinator(Store())
+        config = dict(
+            BASE_CONFIG,
+            servers=[{"name": "A"}, {"name": "B"}],
+        )
+        views, error = await coordinator.query(config, client)
+        self.assertEqual(error, "")
+        self.assertEqual([view.server.row_id for view in views], ["r1", "r2"])
+        self.assertGreaterEqual(client.max_active, 2)
+
+    async def test_room_details_load_concurrently_in_query(self) -> None:
+        class ConcurrentDetailClient(FakeClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.active = 0
+                self.max_active = 0
+
+            async def fetch_details(self, region, row_id, token):
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                try:
+                    await asyncio.sleep(0.01)
+                    return await super().fetch_details(region, row_id, token)
+                finally:
+                    self.active -= 1
+
+        client = ConcurrentDetailClient([_server("r1", "A"), _server("r2", "B")])
+        coordinator = MonitorCoordinator(Store())
+        config = dict(
+            BASE_CONFIG,
+            servers=[
+                {"name": "A", "token": "token-a"},
+                {"name": "B", "token": "token-b"},
+            ],
+        )
+        views, error = await coordinator.query(config, client)
+        self.assertEqual(error, "")
+        self.assertEqual([view.server.row_id for view in views], ["r1", "r2"])
+        self.assertGreaterEqual(client.max_active, 2)
+
+    async def test_room_details_load_concurrently_in_poll(self) -> None:
+        class ConcurrentDetailClient(FakeClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.active = 0
+                self.max_active = 0
+
+            async def fetch_details(self, region, row_id, token):
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+                try:
+                    await asyncio.sleep(0.01)
+                    return await super().fetch_details(region, row_id, token)
+                finally:
+                    self.active -= 1
+
+        client = ConcurrentDetailClient([_server("r1", "A"), _server("r2", "B")])
+        coordinator = MonitorCoordinator(Store())
+        config = dict(
+            BASE_CONFIG,
+            servers=[
+                {"name": "A", "token": "token-a"},
+                {"name": "B", "token": "token-b"},
+            ],
+        )
+        await coordinator.poll(config, client)
+        self.assertGreaterEqual(client.max_active, 2)
+
     async def test_ip_mode_monitors_all_ports_on_ip(self) -> None:
         rows = [
             _server("r1", "一档", "1.1.1.1", 10999),
@@ -383,10 +625,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         config = dict(
             BASE_CONFIG,
             match_mode="ip",
-            server_name="",
-            server_ip="1.1.1.1",
-            server_port=0,
-            extra_servers=[],
+            servers=[{"ip": "1.1.1.1", "port": 0}],
         )
         client = FakeClient(rows)
         coordinator = MonitorCoordinator(Store())
@@ -394,7 +633,11 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error, "")
         self.assertEqual([view.server.row_id for view in views], ["r1", "r2"])
         views, _ = await coordinator.query(
-            dict(config, server_port=20999), client
+            dict(
+                config,
+                servers=[{"ip": "1.1.1.1", "port": 20999}],
+            ),
+            client,
         )
         self.assertEqual([view.server.row_id for view in views], ["r2"])
 
@@ -407,11 +650,9 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         config = dict(
             BASE_CONFIG,
             match_mode="mixed",
-            server_name="早八",
-            server_ip="1.1.1.1",
-            server_port=0,
-            extra_servers=[
-                {"name": "早八的世界", "ip": "1.1.1.1", "port": 10999}
+            servers=[
+                {"name": "早八", "ip": "1.1.1.1", "port": 0},
+                {"name": "早八的世界", "ip": "1.1.1.1", "port": 10999},
             ],
         )
         client = FakeClient(rows)
@@ -427,9 +668,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         ]
         config = dict(
             BASE_CONFIG,
-            server_name="早八",
-            klei_token="pds-g^KU_a^secret",
-            extra_servers=[],
+            servers=[{"name": "早八", "token": "pds-g^KU_a^secret"}],
         )
         client = FakeClient(rows)
         coordinator = MonitorCoordinator(Store())
@@ -448,9 +687,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         rows = [_server("r1", "A", host="pds-g^KU_a^")]
         config = dict(
             BASE_CONFIG,
-            server_name="A",
-            klei_token="pds-g^KU_a^one",
-            extra_servers=[],
+            servers=[{"name": "A", "token": "pds-g^KU_a^one"}],
         )
         client = FakeClient(rows)
         coordinator = MonitorCoordinator(Store())
@@ -468,9 +705,10 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         ]
         config = dict(
             BASE_CONFIG,
-            server_name="A",
-            server_ip="1.1.1.1",
-            extra_servers=[{"name": "B", "ip": "2.2.2.2"}],
+            servers=[
+                {"name": "A", "ip": "1.1.1.1"},
+                {"name": "B", "ip": "2.2.2.2"},
+            ],
             offline_threshold=2,
         )
         client = FakeClient(rows)
@@ -489,27 +727,133 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, [])
         second = await coordinator.poll(config, client)
         self.assertEqual(len(second), 1)
-        self.assertIn("已离开大厅", second[0])
+        self.assertIn("已下线", second[0])
         self.assertFalse(coordinator.monitors["id:r2"].snapshot.found)
 
-    async def test_status_shows_published_endpoint(self) -> None:
+    async def test_invalid_config_is_reported_without_crashing(self) -> None:
+        client = FakeClient([_server("r1", "A")])
+        coordinator = MonitorCoordinator(Store())
+        config = dict(
+            BASE_CONFIG,
+            match_mode="mixed",
+            servers=[{"name": "A", "ip": "1.1.1.1", "port": 70000}],
+        )
+        views, error = await coordinator.query(config, client)
+        self.assertEqual(views, [])
+        self.assertIn("服务器列表第 1 项", error)
+        self.assertEqual(await coordinator.poll(config, client), [])
+
+    def test_push_lists_use_compact_ordered_items(self) -> None:
         server = LobbyServer(
-            name="room", addr="1.2.3.4", port=18000, max_connections=6
+            name="room",
+            connected=2,
+            max_connections=6,
+            players=[
+                LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice"),
+                LobbyPlayer(name="Bob", prefab="wx78"),
+            ],
+        )
+        digest = "\n".join(_online_digest(server))
+        self.assertIn("当前在线 2/6", digest)
+        self.assertIn("1. Alice(威尔逊)-KU_alice", digest)
+        self.assertIn("2. Bob(WX-78)", digest)
+        self.assertNotIn("| 序号 |", digest)
+
+        appearance = _online_appearance(server)
+        self.assertIn("**[饥荒]** 「room」**已上线**（2/6）。", appearance)
+        self.assertIn("1. Alice(威尔逊)-KU_alice", appearance)
+        self.assertNotIn("| 序号 |", appearance)
+
+    def test_push_action_lines_are_compact(self) -> None:
+        server = LobbyServer(name="room", connected=1, max_connections=6)
+        player = LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice")
+        self.assertEqual(
+            _join_leave_line(server, player, joined=True),
+            "**[饥荒]** Alice(威尔逊)-KU_alice **进入服务器**",
+        )
+        self.assertEqual(
+            _join_leave_line(server, player, joined=False),
+            "**[饥荒]** Alice(威尔逊)-KU_alice **离开服务器**",
+        )
+        self.assertEqual(
+            _brief_visit_line(server, player),
+            "**[饥荒]** Alice(威尔逊)-KU_alice **进入后离开**",
+        )
+
+    async def test_status_uses_mobile_layout_and_blockquote(self) -> None:
+        server = LobbyServer(
+            name="room",
+            addr="1.2.3.4",
+            port=18000,
+            max_connections=6,
+            season="winter",
+            mode="survival",
+            day=28,
+            days_left_in_season=8,
         )
         text = format_status(server)
-        self.assertIn("1.2.3.4:18000", text)
-        self.assertIn('c_connect("1.2.3.4",18000)', text)
+        self.assertIn("### room", text)
+        self.assertIn("| 项目 | 内容 |", text)
+        self.assertIn("| 人数 | 0/6 |", text)
+        self.assertIn("| 模式 | 生存 |", text)
+        self.assertIn("| 季节 | 冬天 |", text)
+        self.assertIn("| 进度 | 第 28 天，本季剩余 8 天 |", text)
+        self.assertIn("**人员**\n\n无", text)
+        self.assertIn('> c_connect("1.2.3.4",18000)', text)
+        self.assertNotIn("大厅公布地址", text)
+
+    def test_status_lists_players_as_unordered_items(self) -> None:
+        server = LobbyServer(
+            name="room",
+            connected=2,
+            max_connections=6,
+            players=[
+                LobbyPlayer(name="小白玩家", prefab="wilson", userid="KU_xxxx"),
+                LobbyPlayer(name="无网号", prefab="wx78"),
+            ],
+        )
+        text = format_status(server)
+        self.assertIn("| 人数 | 2/6 |", text)
+        self.assertIn("- 小白玩家-KU_xxxx", text)
+        self.assertIn("- 无网号", text)
+        self.assertNotIn("- 无网号-", text)
+        self.assertNotIn("| 序号 | 昵称 | 角色 | KU_ |", text)
+
+    def test_status_does_not_list_mods(self) -> None:
+        server = LobbyServer(
+            name="room",
+            max_connections=6,
+            mods=True,
+            raw={
+                "tags": (
+                    "WS:AA,简体中文 (simplified chinese),survival,投票,洞穴,"
+                    "simple health bar 2.16,dyc,medal,能力勋章,棱镜"
+                )
+            },
+        )
+        text = format_status(server)
+        self.assertNotIn("**模组**", text)
+        self.assertNotIn("simple health bar", text)
+        self.assertNotIn("medal", text)
+        self.assertNotIn("棱镜", text)
+        self.assertNotIn("有模组", text)
 
     def test_online_players_shows_only_current_roster(self) -> None:
         server = LobbyServer(
             name="room",
-            connected=1,
+            connected=2,
             max_connections=6,
-            players=[LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice")],
+            players=[
+                LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice"),
+                LobbyPlayer(name="Bob", prefab="wx78"),
+            ],
         )
         text = format_online_players(server)
-        self.assertIn("**当前在线** · 1/6", text)
-        self.assertIn("| 1 | Alice | 威尔逊 | `KU_alice` |", text)
+        self.assertIn("**当前在线** · 2/6", text)
+        self.assertIn("1. Alice(威尔逊)-KU_alice", text)
+        self.assertIn("2. Bob(WX-78)", text)
+        self.assertNotIn("2. Bob(WX-78)-", text)
+        self.assertNotIn("| 序号 | 昵称 | 角色 | KU_ |", text)
         self.assertNotIn("季节", text)
 
     def test_online_players_empty_room(self) -> None:

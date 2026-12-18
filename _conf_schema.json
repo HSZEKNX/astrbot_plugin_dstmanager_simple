@@ -2,85 +2,85 @@
   "match_mode": {
     "description": "匹配模式",
     "type": "string",
-    "hint": "全局模式，对主房间和「更多服务器」都生效。名称模糊查询：只看房间名；IP 配置：只看 IP（可加端口）；混合模式：房间名和 IP 必须同时匹配。所有匹配到的房间都会监测，重复房间自动去重。",
+    "hint": "对「服务器列表」中的每一项统一生效。名称模糊查询只使用房间名；IP 配置只使用 IP 和端口；混合模式必须同时填写房间名和 IP。与当前模式无关的字段会自动忽略。",
     "options": ["name", "ip", "mixed"],
     "labels": ["名称模糊查询", "IP 配置", "混合模式（名称 + IP）"],
     "default": "name"
   },
-  "server_name": {
-    "description": "房间名称",
-    "type": "string",
-    "hint": "大厅里显示的房间名，支持包含匹配。例如填「早八」就能匹配「早八的世界」。名称模糊查询和混合模式必填，IP 配置模式忽略此项。",
-    "obvious_hint": true,
-    "default": ""
-  },
-  "server_ip": {
-    "description": "服务器 IP（可选）",
-    "type": "string",
-    "hint": "云服务器公网 IP。名称模糊查询模式忽略此项；IP 配置和混合模式必填。",
-    "default": ""
-  },
-  "server_port": {
-    "description": "服务器端口（可选）",
-    "type": "int",
-    "hint": "玩家连接房间用的公开游戏端口（自定义端口填这个），不是分片同步端口，也不是 Steam 查询端口。填 0 不按端口过滤。IP 配置和混合模式下可用。",
-    "default": 0
-  },
-  "extra_servers": {
-    "description": "更多服务器（可选）",
+  "servers": {
+    "description": "服务器列表",
     "type": "template_list",
-    "hint": "同时监测其他房间。每一项按全局匹配模式填写；地区和平台留空时沿用上面的设置，Token 不继承。匹配到多个房间时会全部监测并自动去重。",
+    "hint": "所有房间统一在这里配置，不再单独设置主服务器。每项按当前匹配模式填写；地区或平台选择「沿用全局」即可。匹配到多个房间时会全部监测并自动去重。",
+    "obvious_hint": true,
     "default": [],
     "templates": {
       "server": {
         "name": "服务器",
-        "hint": "一个匹配规则，按全局匹配模式生效。",
+        "hint": "一个房间或一组匹配规则。",
         "items": {
           "name": {
-            "description": "房间名（可选）",
+            "description": "房间名称",
             "type": "string",
-            "hint": "大厅里显示的房间名，支持包含匹配。名称模糊查询和混合模式必填，IP 配置模式忽略此项。",
+            "hint": "名称模糊查询和混合模式必填，支持包含匹配；IP 配置模式忽略此项。",
             "default": ""
           },
           "ip": {
-            "description": "服务器 IP（可选）",
+            "description": "服务器 IP",
             "type": "string",
-            "hint": "IP 配置和混合模式必填。同一 IP 上有多个房间时，配合不同的端口区分。",
+            "hint": "IP 配置和混合模式必填；名称模糊查询模式忽略此项。同一 IP 有多个房间时可用端口区分。",
             "default": ""
           },
           "port": {
-            "description": "公开游戏端口（可选）",
+            "description": "公开游戏端口",
             "type": "int",
-            "hint": "玩家连接用的公开端口。填 0 不按端口过滤。",
+            "hint": "玩家连接房间用的公开端口，不是分片同步端口或 Steam 查询端口。填 0 不按端口过滤；名称模糊查询模式忽略此项。",
             "default": 0
           },
           "token": {
-            "description": "Klei Token（可选）",
+            "description": "Klei Token",
             "type": "string",
             "secret": true,
-            "hint": "这个房间集群的 cluster_token.txt。不填只能看人数和季节。",
+            "hint": "这个房间集群的 cluster_token.txt。不填只能查看人数和季节。",
             "default": ""
           },
           "region": {
-            "description": "大厅地区（可选）",
+            "description": "大厅地区",
             "type": "string",
-            "hint": "留空沿用上面的全局地区，可填 auto。",
-            "default": ""
+            "hint": "默认沿用全局地区，也可为这个房间单独选择。",
+            "options": [
+              "inherit",
+              "auto",
+              "ap-east-1",
+              "ap-southeast-1",
+              "us-east-1",
+              "eu-central-1"
+            ],
+            "labels": [
+              "沿用全局",
+              "自动（所有地区）",
+              "亚太东部",
+              "亚太东南部",
+              "美国东部",
+              "欧洲中部"
+            ],
+            "default": "inherit"
           },
           "platform": {
-            "description": "平台（可选）",
+            "description": "平台",
             "type": "string",
-            "hint": "留空沿用上面的全局平台。Steam 联机填 Steam，WeGame 填 Rail。",
-            "default": ""
+            "hint": "默认沿用全局平台，也可为这个房间单独选择。",
+            "options": ["inherit", "Steam", "Rail"],
+            "labels": ["沿用全局", "Steam", "WeGame / Rail"],
+            "default": "inherit"
           }
         }
       }
     }
   },
   "region": {
-    "description": "大厅地区",
+    "description": "默认大厅地区",
     "type": "string",
-    "hint": "不确定就选 auto，插件会依次查询常见地区。",
+    "hint": "服务器列表中选择「沿用全局」时使用此值。不确定就选自动。",
     "default": "ap-east-1",
     "options": [
       "auto",
@@ -88,22 +88,22 @@
       "ap-southeast-1",
       "us-east-1",
       "eu-central-1"
+    ],
+    "labels": [
+      "自动（所有地区）",
+      "亚太东部",
+      "亚太东南部",
+      "美国东部",
+      "欧洲中部"
     ]
   },
   "platform": {
-    "description": "平台",
+    "description": "默认平台",
     "type": "string",
-    "hint": "Steam 联机选 Steam；WeGame / 腾讯选 Rail。",
+    "hint": "服务器列表中选择「沿用全局」时使用此值。",
     "default": "Steam",
-    "options": ["Steam", "Rail"]
-  },
-  "klei_token": {
-    "description": "Klei Token（cluster_token.txt）",
-    "type": "string",
-    "secret": true,
-    "hint": "云服务器集群目录里的 cluster_token.txt 全文。不填也能查人数和季节，但看不到谁进谁出、KU_ID。详见 README。",
-    "obvious_hint": true,
-    "default": ""
+    "options": ["Steam", "Rail"],
+    "labels": ["Steam", "WeGame / Rail"]
   },
   "poll_interval": {
     "description": "轮询间隔（秒）",
@@ -114,7 +114,7 @@
   "offline_threshold": {
     "description": "连续找不到几次算离线",
     "type": "int",
-    "hint": "大厅刷新偶尔会漏房间，连续几次找不到才判定离线，避免误报。",
+    "hint": "大厅刷新偶尔会漏房间，连续几次才判定离线，避免误报。",
     "default": 3
   },
   "http_proxy": {
@@ -129,7 +129,7 @@
     "default": true
   },
   "notify_online_offline": {
-    "description": "推送服务器上线/离开大厅",
+    "description": "推送服务器上线 / 离开大厅",
     "type": "bool",
     "default": true
   }

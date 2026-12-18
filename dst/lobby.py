@@ -114,6 +114,7 @@ class LobbyClient:
     def __init__(self, proxy: str = "") -> None:
         self._proxy = proxy.strip() or None
         self._session: aiohttp.ClientSession | None = None
+        self._list_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def close(self) -> None:
         if self._session and not self._session.closed:
@@ -137,44 +138,49 @@ class LobbyClient:
         cache_key = (region, platform)
         if cache is not None and cache_key in cache:
             return cache[cache_key]
-        url = LIST_URL.format(region=region, platform=platform)
-        raw: bytes | None = None
-        last_exc: BaseException | None = None
-        for attempt in range(2):
-            session = await self._session_get()
+
+        lock = self._list_locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            if cache is not None and cache_key in cache:
+                return cache[cache_key]
+            url = LIST_URL.format(region=region, platform=platform)
+            raw: bytes | None = None
+            last_exc: BaseException | None = None
+            for attempt in range(2):
+                session = await self._session_get()
+                try:
+                    async with session.get(url, proxy=self._proxy) as resp:
+                        if resp.status != 200:
+                            raise LobbyError(f"大厅列表 HTTP {resp.status}（{region}）")
+                        raw = await resp.read()
+                    break
+                except _NETWORK_ERRORS as exc:
+                    last_exc = exc
+                    await self.close()
+                    if attempt == 0:
+                        logger.warning(f"大厅列表超时或请求失败，将重试一次：{exc}")
+                        continue
+                    raise LobbyError(f"大厅列表超时或请求失败：{exc}") from exc
+            if raw is None:
+                raise LobbyError(f"大厅列表超时或请求失败：{last_exc}") from last_exc
+
+            text = _decode_maybe_gzip(raw)
             try:
-                async with session.get(url, proxy=self._proxy) as resp:
-                    if resp.status != 200:
-                        raise LobbyError(f"大厅列表 HTTP {resp.status}（{region}）")
-                    raw = await resp.read()
-                break
-            except _NETWORK_ERRORS as exc:
-                last_exc = exc
-                await self.close()
-                if attempt == 0:
-                    logger.warning(f"大厅列表超时或请求失败，将重试一次：{exc}")
-                    continue
-                raise LobbyError(f"大厅列表超时或请求失败：{exc}") from exc
-        if raw is None:
-            raise LobbyError(f"大厅列表超时或请求失败：{last_exc}") from last_exc
+                payload = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise LobbyError(f"大厅列表不是合法 JSON：{exc}") from exc
 
-        text = _decode_maybe_gzip(raw)
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise LobbyError(f"大厅列表不是合法 JSON：{exc}") from exc
+            rows = payload.get("GET", payload) if isinstance(payload, dict) else payload
+            if not isinstance(rows, list):
+                raise LobbyError("大厅列表格式异常")
 
-        rows = payload.get("GET", payload) if isinstance(payload, dict) else payload
-        if not isinstance(rows, list):
-            raise LobbyError("大厅列表格式异常")
-
-        servers: list[LobbyServer] = []
-        for item in rows:
-            if isinstance(item, dict):
-                servers.append(_server_from_list_item(item, region, platform))
-        if cache is not None:
-            cache[cache_key] = servers
-        return servers
+            servers: list[LobbyServer] = []
+            for item in rows:
+                if isinstance(item, dict):
+                    servers.append(_server_from_list_item(item, region, platform))
+            if cache is not None:
+                cache[cache_key] = servers
+            return servers
 
     async def fetch_details(
         self, region: str, row_id: str, token: str
