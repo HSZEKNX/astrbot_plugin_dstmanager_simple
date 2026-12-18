@@ -1,5 +1,5 @@
 name: astrbot_plugin_dst
-display_name: 饥荒助手
+display_name: 饥荒助手(多房间监听)
 short_desc: 多房间并发监测饥荒服务器，推送进出与上下线，查看状态和当前在线。
 desc: |
   按公网 IP + 端口监测多个饥荒联机版专用服，推送房间上下线和玩家进出，支持状态与当前在线查询。
