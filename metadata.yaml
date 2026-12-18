@@ -3,7 +3,7 @@ display_name: 饥荒助手
 short_desc: 多房间并发监测饥荒服务器，推送进出与上下线，查看状态和当前在线。
 desc: |
   按公网 IP + 端口监测多个饥荒联机版专用服，推送房间上下线和玩家进出，支持状态与当前在线查询。
-version: 1.7.1
+version: 1.7.2
 author: Kur0Ai1uro
 repo: https://github.com/Kur0Ai1uro/astrbot_plugin_dstmanager
 astrbot_version: ">=4.10.4"

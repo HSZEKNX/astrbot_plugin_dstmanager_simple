@@ -65,6 +65,7 @@ from dst.monitor import (  # noqa: E402
     _room_key,
     format_online_players,
     format_status,
+    tag_message,
 )
 from dst.targets import TargetError, parse_targets, select_targets  # noqa: E402
 from dst.store import PluginStore, canonical_umo  # noqa: E402
@@ -548,6 +549,11 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         messages = await coordinator.poll(config, client)
         self.assertEqual(len(messages), 1)
         self.assertIn("**[饥荒·测试服一档 246810]**", messages[0])
+        self.assertIn(
+            "\n> **Alice(威尔逊)-KU_alice 进入服务器，当前在线 1/6**",
+            messages[0],
+        )
+        self.assertIn("\n· Alice(威尔逊)-KU_alice", messages[0])
         self.assertIn("Alice", messages[0])
         self.assertEqual(
             coordinator.monitors["host:KU_b|net:192.0.2.10:20999"].snapshot.players,
@@ -782,7 +788,10 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, [])
         second = await coordinator.poll(config, client)
         self.assertEqual(len(second), 1)
+        self.assertIn("**[饥荒·B]**", second[0])
+        self.assertIn("\n· **已下线**", second[0])
         self.assertIn("已下线", second[0])
+        self.assertNotIn("「B」", second[0])
         self.assertFalse(coordinator.monitors["net:1.1.1.1:18002"].snapshot.found)
 
     async def test_restart_with_new_row_id_reuses_host_ip_port_monitor(self) -> None:
@@ -846,6 +855,45 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1. Alice(威尔逊)-KU_alice", appearance)
         self.assertNotIn("| 序号 |", appearance)
 
+    def test_multi_room_tag_removes_duplicate_room_name(self) -> None:
+        offline = "**[饥荒]** 「room」**已下线**（可能关服、重启或未公开）。"
+        self.assertEqual(
+            tag_message(offline, "room"),
+            "**[饥荒·room]**\n· **已下线**（可能关服、重启或未公开）。",
+        )
+
+        online = "**[饥荒]** 「room」**已上线**（2/6）。"
+        self.assertEqual(
+            tag_message(online, "room（1.1.1.1:10999）"),
+            "**[饥荒·room（1.1.1.1:10999）]**\n· **已上线**（2/6）。",
+        )
+
+        join = (
+            "**[饥荒]** Alice(威尔逊)-KU_alice **进入服务器**\n"
+            "当前在线 2/6\n\n"
+            "1. Alice(威尔逊)-KU_alice\n"
+            "2. Bob(WX-78)"
+        )
+        self.assertEqual(
+            tag_message(join, "room"),
+            "**[饥荒·room]**\n"
+            "> **Alice(威尔逊)-KU_alice 进入服务器，当前在线 2/6**\n"
+            "· Alice(威尔逊)-KU_alice\n"
+            "· Bob(WX-78)",
+        )
+
+        leave = (
+            "**[饥荒]** Bob(WX-78) **离开服务器**\n"
+            "当前在线 1/6\n\n"
+            "1. Alice(威尔逊)-KU_alice"
+        )
+        self.assertEqual(
+            tag_message(leave, "room"),
+            "**[饥荒·room]**\n"
+            "> **Bob(WX-78) 离开服务器，当前在线 1/6**\n"
+            "· Alice(威尔逊)-KU_alice",
+        )
+
     def test_push_action_lines_are_compact(self) -> None:
         server = LobbyServer(name="room", connected=1, max_connections=6)
         player = LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice")
@@ -883,6 +931,10 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("**人员**\n\n无", text)
         self.assertIn('> c_connect("1.2.3.4",18000)', text)
         self.assertNotIn("大厅公布地址", text)
+
+        titled = format_status(server, title="room（1.2.3.4:18000）")
+        self.assertTrue(titled.startswith("### room（1.2.3.4:18000）"))
+        self.assertNotIn("### room\n", titled)
 
     def test_status_lists_players_as_unordered_items(self) -> None:
         server = LobbyServer(

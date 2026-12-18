@@ -639,8 +639,62 @@ class MonitorCoordinator:
 
 
 def tag_message(text: str, label: str) -> str:
-    marker = "**[饥荒]**"
-    return text.replace(marker, f"**[饥荒·{md_escape(label)}]**")
+    escaped_label = md_escape(label)
+    prefix = f"**[饥荒·{escaped_label}]**"
+    tagged = text.replace("**[饥荒]**", prefix)
+    if not tagged.startswith(prefix):
+        return tagged
+
+    # 多房间消息已带来源标签，去掉开头重复的「房间名」。
+    rest = tagged[len(prefix) :]
+    quoted = re.match(r"\s*「([^」]+)」", rest)
+    if quoted:
+        name = quoted.group(1)
+        if escaped_label == name or escaped_label.startswith(name + "（"):
+            rest = rest[quoted.end() :].lstrip()
+            return f"{prefix}\n· {rest}" if rest else prefix
+
+    roster_push = _format_roster_push(rest)
+    if roster_push is not None:
+        return f"{prefix}\n{roster_push}"
+    return tagged
+
+
+def _format_roster_push(text: str) -> str | None:
+    """把多房间玩家进出消息整理为引用行和 · 名单。"""
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    action_pattern = re.compile(
+        r"^(.+?)\s+\*\*(进入服务器|离开服务器|进入后离开)\*\*$"
+    )
+    actions: list[str] = []
+    index = 0
+    while index < len(lines):
+        match = action_pattern.match(lines[index].strip())
+        if not match:
+            break
+        actions.append(f"{match.group(1)} {match.group(2)}")
+        index += 1
+    if not actions:
+        return None
+
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index >= len(lines) or not lines[index].strip().startswith("当前在线"):
+        return None
+    digest = lines[index].strip()
+    index += 1
+
+    roster: list[str] = []
+    for line in lines[index:]:
+        item = re.sub(r"^\d+\.\s*", "", line.strip())
+        if item:
+            roster.append(item)
+
+    output = [f"> **{'；'.join(actions)}，{digest}**"]
+    output.extend(f"· {player}" for player in roster)
+    return "\n".join(output)
 
 
 def _already_tracked(
@@ -870,6 +924,7 @@ def format_status(
     *,
     error: str = "",
     token_warning: str = "",
+    title: str | None = None,
 ) -> str:
     if error and not server:
         return f"**查询失败**\n\n{md_escape(error)}"
@@ -892,7 +947,7 @@ def format_status(
     )
 
     lines = [
-        f"### {md_escape(server.name)}",
+        f"### {md_escape(title if title is not None else server.name)}",
         "",
         _md_table(["项目", "内容"], rows),
     ]
