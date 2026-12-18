@@ -1,9 +1,10 @@
 name: astrbot_plugin_dst
 display_name: 饥荒助手
-short_desc: 按名称、IP 或混合模式监测所有匹配的饥荒联机版服务器与玩家进出。
+short_desc: 多房间并发监测饥荒服务器，推送进出与上下线，查看状态和当前在线。
 desc: |
-  通过 Klei 公共大厅按全局匹配模式找出所有匹配的饥荒联机版（DST）房间，
-  自动去重后分别监测，推送上线/离线和玩家进出；查看房间状态、直连代码和当前在线玩家。不展示 SteamID。
+  通过 Klei 公共大厅同时监测多个饥荒联机版（DST）房间，支持名称、IP、混合匹配与自动去重；
+  规则匹配和房间详情并发读取，推送上线/离线和玩家进出；提供手机友好的状态表、在线列表与直连代码。
+  不提供历史玩家、物品或控制台指令检索，不展示 SteamID。
 version: 1.7.1
 author: Kur0Ai1uro
 repo: https://github.com/Kur0Ai1uro/astrbot_plugin_dstmanager

@@ -48,7 +48,7 @@ _QUERY_COMMAND_ALIASES = {
 @register(
     "astrbot_plugin_dst",
     "Kur0Ai1uro",
-    "饥荒联机版助手：大厅监测、玩家进出推送",
+    "饥荒联机版助手：多房间监测、并发查询、玩家进出推送",
     "1.7.1",
 )
 class Main(Star):
