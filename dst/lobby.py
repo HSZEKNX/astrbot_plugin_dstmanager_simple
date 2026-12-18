@@ -240,24 +240,6 @@ class LobbyClient:
             last_error = "详情返回为空"
         raise LobbyError(f"无法读取房间详情：{last_error}")
 
-    async def find_servers(
-        self,
-        *,
-        region: str,
-        platform: str,
-        ip: str,
-        port: int,
-        cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
-    ) -> tuple[list[LobbyServer], str]:
-        """按 IP + 端口查找，返回 (匹配结果, 实际查询到的地区)。"""
-        return await self.find_all_servers(
-            region=region,
-            platform=platform,
-            ip=ip,
-            port=port,
-            cache=cache,
-        )
-
     async def find_all_servers(
         self,
         *,

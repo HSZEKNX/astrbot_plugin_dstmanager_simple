@@ -17,13 +17,10 @@ INCLUDE_FILES = [
     "LICENSE",
     "README.md",
     "CHANGELOG.md",
-    "data/items.json",
-    "data/commands.json",
     "dst/__init__.py",
     "dst/i18n.py",
     "dst/lobby.py",
     "dst/monitor.py",
-    "dst/search.py",
     "dst/store.py",
     "dst/targets.py",
 ]

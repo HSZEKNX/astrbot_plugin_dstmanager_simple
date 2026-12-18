@@ -18,7 +18,7 @@ from .lobby import (
     LobbyServer,
     apply_details,
 )
-from .store import PluginStore, format_local_time
+from .store import PluginStore
 from .targets import RuleKey, Target, TargetError, parse_targets
 
 RULE_MATCH_CONCURRENCY = 8
@@ -101,20 +101,9 @@ class ServerMonitor:
     ) -> list[str]:
         self.last_token_warning = token_warning
         self.last_error = ""
-        joined, left, messages = self._mark_found(
+        _, _, messages = self._mark_found(
             config, server, roster_ok=server.roster_known
         )
-        pending_keys = set(self.snapshot.pending)
-        settled_players = [
-            p for p in server.players if p.key not in pending_keys
-        ]
-        if self._ready:
-            await self.store.record_players(joined, joined=True)
-            await self.store.record_players(left, joined=False)
-            if settled_players:
-                await self.store.record_players(settled_players, joined=None)
-        elif settled_players:
-            await self.store.record_players(settled_players, joined=None)
         return self._after_poll(messages)
 
     async def poll_missing(self, config: dict[str, Any]) -> list[str]:
@@ -438,11 +427,6 @@ class MonitorCoordinator:
         self.monitors: dict[str, ServerMonitor] = {}
         self.labels: dict[str, str] = {}
         self.rule_rooms: dict[RuleKey, set[str]] = {}
-
-    def enrich_cached(self) -> None:
-        for monitor in self.monitors.values():
-            if monitor.last_server and monitor.last_server.players:
-                self.store.enrich_players(monitor.last_server.players)
 
     async def _discover(
         self,
@@ -945,157 +929,6 @@ def format_status(
     if error:
         lines.append(md_escape(error))
     return "\n".join(lines)
-
-
-def format_player_rows(
-    rows: list[dict[str, Any]], keyword: str, start: int = 1, *, listing: bool = False
-) -> str:
-    title = "**玩家列表**" if listing else f"**玩家检索** · `{md_escape(keyword)}`"
-    if not rows:
-        empty = "进过服后才会留下记录。" if listing else "没有找到，进过服后才会留下记录。"
-        return f"{title}\n{empty}"
-    table_rows: list[list[str]] = []
-    for i, row in enumerate(rows, start):
-        name_text = str(row.get("name") or "").strip()
-        ku = str(row.get("userid") or "")
-        ku_cell = f"`{_md_cell(ku)}`" if ku.startswith("KU_") else "-"
-        table_rows.append(
-            [
-                str(i),
-                _md_cell(name_text or "未知"),
-                _md_cell(character_name(str(row.get("prefab") or ""))),
-                ku_cell,
-                str(row.get("join_count") or 0),
-                _md_cell(format_local_time(str(row.get("last_seen") or ""))),
-            ]
-        )
-    return (
-        f"{title}\n\n"
-        + _md_table(
-            ["序号", "昵称", "角色", "KU_", "进服", "上次见到"],
-            table_rows,
-            ["---:", "---", "---", "---", "---:", "---"],
-        )
-    )
-
-
-def _row_names(row: dict[str, Any]) -> list[str]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for raw in [row.get("name"), *(row.get("names") or [])]:
-        text = str(raw or "").strip()
-        key = text.lower()
-        if not text or key in seen:
-            continue
-        seen.add(key)
-        names.append(text)
-    return names
-
-
-def _row_identity(row: dict[str, Any]) -> str:
-    return str(row.get("userid") or row.get("netid") or row.get("key") or id(row))
-
-
-def format_name_collisions(
-    matched: list[dict[str, Any]], everyone: list[dict[str, Any]]
-) -> str:
-    """查询结果里的昵称若还对应其他玩家，标明这些不是同一个人。"""
-    if not matched:
-        return ""
-    interesting = {name.lower() for row in matched for name in _row_names(row)}
-    grouped: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-    for row in everyone:
-        seen_in_row: set[str] = set()
-        for name in _row_names(row):
-            key = name.lower()
-            if key not in interesting or key in seen_in_row:
-                continue
-            seen_in_row.add(key)
-            grouped.setdefault(key, []).append((name, row))
-    lines: list[str] = []
-    for items in grouped.values():
-        unique: list[tuple[str, dict[str, Any]]] = []
-        seen_ids: set[str] = set()
-        for name, row in items:
-            identity = _row_identity(row)
-            if identity in seen_ids:
-                continue
-            seen_ids.add(identity)
-            unique.append((name, row))
-        if len(unique) < 2:
-            continue
-        display = unique[0][0]
-        lines.append(
-            f"**重名** `{md_escape(display)}` 对应 {len(unique)} 个不同玩家，不是同一个人。"
-        )
-        for _name, row in unique:
-            ku = str(row.get("userid") or "")
-            ku_text = f"`{md_escape(ku)}`" if ku.startswith("KU_") else "无 KU_"
-            lines.append(
-                f"- {ku_text}  上次见到 {md_escape(format_local_time(str(row.get('last_seen') or '')))}"
-            )
-        lines.append("请用 `KU_` 区分，例如 `/饥荒玩家 KU_xxxxxxxx`。")
-    if not lines:
-        return ""
-    return "\n\n" + "\n".join(lines)
-
-
-def format_items(
-    rows: list[dict[str, Any]], keyword: str, start: int = 1
-) -> str:
-    title = f"**物品检索** · `{md_escape(keyword)}`"
-    if not rows:
-        return f"{title}\n没有找到，可试中文名、英文名或 prefab。"
-    table_rows: list[list[str]] = []
-    for i, row in enumerate(rows, start):
-        prefab = str(row.get("prefab") or "?")
-        give = str(row.get("give") or f'c_give("{prefab}", 1)')
-        table_rows.append(
-            [
-                str(i),
-                _md_cell(str(row.get("zh") or "")),
-                _md_cell(str(row.get("en") or "")),
-                f"`{_md_cell(prefab)}`",
-                f"`{_md_cell(give)}`",
-            ]
-        )
-    return (
-        f"{title}\n\n"
-        + _md_table(
-            ["序号", "中文", "英文", "prefab", "给予"],
-            table_rows,
-            ["---:", "---", "---", "---", "---"],
-        )
-    )
-
-
-def format_commands(
-    rows: list[dict[str, Any]], keyword: str, start: int = 1
-) -> str:
-    title = f"**指令检索** · `{md_escape(keyword)}`"
-    if not rows:
-        return f"{title}\n没有找到，可试中文或命令名，如 `give`、`godmode`。"
-    table_rows: list[list[str]] = []
-    for i, row in enumerate(rows, start):
-        usage = str(row.get("usage") or row.get("name") or "")
-        table_rows.append(
-            [
-                str(i),
-                _md_cell(str(row.get("zh") or row.get("name") or "")),
-                f"`{_md_cell(usage)}`",
-                "需管理员" if row.get("admin") else "-",
-                _md_cell(str(row.get("desc") or "-")),
-            ]
-        )
-    return (
-        f"{title}\n\n"
-        + _md_table(
-            ["序号", "名称", "用法", "权限", "说明"],
-            table_rows,
-            ["---:", "---", "---", "---", "---"],
-        )
-        + "\n\n只检索用法，不会代为执行。"
-    )
 
 
 def _day_suffix(server: LobbyServer) -> str:

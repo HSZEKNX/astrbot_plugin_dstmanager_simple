@@ -91,9 +91,6 @@ class SimStore:
     def adopt_rename(self, player: Any) -> str:
         return ""
 
-    async def record_players(self, players: list[Any], joined: bool | None) -> None:
-        return None
-
 
 class LobbyHttp:
     def __init__(self, proxy: str = "") -> None:

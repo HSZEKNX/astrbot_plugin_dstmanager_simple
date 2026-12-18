@@ -6,6 +6,7 @@ import ast
 import asyncio
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -66,12 +67,10 @@ from dst.monitor import (  # noqa: E402
     format_status,
 )
 from dst.targets import TargetError, parse_targets, select_targets  # noqa: E402
+from dst.store import PluginStore, canonical_umo  # noqa: E402
 
 
 class Store:
-    async def record_players(self, players, joined=True):
-        pass
-
     def enrich_players(self, players):
         pass
 
@@ -272,6 +271,40 @@ class TargetTests(unittest.TestCase):
         self.assertIn("port", items)
         self.assertIn("options", items["region"])
         self.assertIn("options", items["platform"])
+
+
+class StoreTests(unittest.TestCase):
+    def test_enrich_players_updates_ku_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PluginStore.__new__(PluginStore)
+            store._dir = Path(tmp)
+            store.ku_by_name = {}
+            player = LobbyPlayer(name="Alice", userid="KU_alice")
+            store.enrich_players([player])
+            self.assertEqual(store.ku_by_name, {"Alice": "KU_alice"})
+            self.assertEqual(
+                (store._dir / "player.txt").read_text(encoding="utf-8"),
+                "KU_alice=Alice\n",
+            )
+
+            missing_id = LobbyPlayer(name="Alice")
+            store.enrich_players([missing_id])
+            self.assertEqual(missing_id.userid, "KU_alice")
+
+    def test_adopt_rename_updates_ku_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PluginStore.__new__(PluginStore)
+            store._dir = Path(tmp)
+            store.ku_by_name = {"Alice": "KU_alice"}
+            player = LobbyPlayer(name="Alicia", userid="KU_alice")
+            self.assertEqual(store.adopt_rename(player), "Alice")
+            self.assertEqual(store.ku_by_name, {"Alicia": "KU_alice"})
+
+    def test_canonical_umo_folds_group_session(self) -> None:
+        self.assertEqual(
+            canonical_umo("platform:GroupMessage:user_123"),
+            "platform:GroupMessage:123",
+        )
 
 
 class CommandAliasTests(unittest.TestCase):
