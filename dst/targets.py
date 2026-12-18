@@ -6,7 +6,6 @@ import ipaddress
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-MATCH_MODES = ("name", "ip", "mixed")
 REGION_OPTIONS = (
     "auto",
     "ap-east-1",
@@ -16,31 +15,20 @@ REGION_OPTIONS = (
 )
 PLATFORM_OPTIONS = ("Steam", "Rail")
 INHERIT = "inherit"
-RuleKey = tuple[str, str, int, str, str, str, str]
+RuleKey = tuple[str, int, str, str, str]
 
 
 class TargetError(ValueError):
     """无法从配置或命令参数确定房间。"""
 
 
-def match_mode(value: Any) -> str:
-    mode = str(value or "").strip().lower()
-    if not mode:
-        return "name"
-    if mode not in MATCH_MODES:
-        raise TargetError("匹配模式只能是：name、ip、mixed。")
-    return mode
-
-
 @dataclass(frozen=True)
 class Target:
-    name: str
     ip: str
     port: int
     token: str
     region: str
     platform: str
-    mode: str
     key: RuleKey
     label: str
 
@@ -62,18 +50,19 @@ def _choice(value: Any, allowed: tuple[str, ...], fallback: str, label: str) -> 
 
 
 def _port(value: Any, label: str) -> int:
+    message = f"{label}必须填写 1～65535 的整数。"
     if value in (None, ""):
-        return 0
+        raise TargetError(message)
     if isinstance(value, bool):
-        raise TargetError(f"{label}必须是 0～65535 的整数。")
+        raise TargetError(message)
     if isinstance(value, int):
         port = value
     elif isinstance(value, str) and value.strip().isdigit():
         port = int(value.strip())
     else:
-        raise TargetError(f"{label}必须是 0～65535 的整数。")
-    if not 0 <= port <= 65535:
-        raise TargetError(f"{label}必须是 0～65535 的整数。")
+        raise TargetError(message)
+    if not 1 <= port <= 65535:
+        raise TargetError(message)
     return port
 
 
@@ -87,34 +76,18 @@ def _ip(value: Any, label: str) -> str:
 
 def _spec(
     item: dict[str, Any],
-    mode: str,
     index: int,
     default_region: str,
     default_platform: str,
 ) -> Target | None:
     label = f"服务器列表第 {index} 项"
-    name = _text(item.get("name"))
     ip = _text(item.get("ip"))
-    if not name and not ip:
+    if not any(_text(item.get(key)) for key in ("name", "ip", "port", "token")):
         return None
-
-    port = 0
-    if mode == "name":
-        if not name:
-            raise TargetError(f"{label}：名称模糊查询模式需要填写房间名。")
-        ip = ""
-    elif mode == "ip":
-        if not ip:
-            raise TargetError(f"{label}：IP 配置模式需要填写服务器 IP。")
-        name = ""
-        ip = _ip(ip, f"{label}的 IP")
-        port = _port(item.get("port"), f"{label}的端口")
-    else:
-        if not name or not ip:
-            raise TargetError(f"{label}：混合模式需要同时填写房间名和服务器 IP。")
-        ip = _ip(ip, f"{label}的 IP")
-        port = _port(item.get("port"), f"{label}的端口")
-
+    if not ip:
+        raise TargetError(f"{label}：必须填写服务器 IP。")
+    ip = _ip(ip, f"{label}的 IP")
+    port = _port(item.get("port"), f"{label}的端口")
     region = _choice(
         item.get("region"),
         REGION_OPTIONS,
@@ -129,68 +102,43 @@ def _spec(
     )
     token = _text(item.get("token"))
     return Target(
-        name=name,
         ip=ip,
         port=port,
         token=token,
         region=region,
         platform=platform,
-        mode=mode,
-        key=(
-            name.casefold(),
-            ip,
-            port,
-            mode,
-            region.casefold(),
-            platform.casefold(),
-            token,
-        ),
-        label="",
+        key=(ip, port, region.casefold(), platform.casefold(), token),
+        label=f"{ip}:{port}",
     )
 
 
 def _with_label(target: Target, label: str) -> Target:
     return Target(
-        name=target.name,
         ip=target.ip,
         port=target.port,
         token=target.token,
         region=target.region,
         platform=target.platform,
-        mode=target.mode,
         key=target.key,
         label=label,
     )
 
 
-def _base_label(target: Target) -> str:
-    if target.mode != "ip" and target.name:
-        return target.name
-    if target.ip and target.port:
-        return f"{target.ip}:{target.port}"
-    return target.ip or target.name
-
-
 def _label_targets(targets: list[Target]) -> list[Target]:
     counts: dict[str, int] = {}
     for target in targets:
-        base = _base_label(target)
-        counts[base.casefold()] = counts.get(base.casefold(), 0) + 1
+        counts[target.label] = counts.get(target.label, 0) + 1
+
     labeled: list[Target] = []
-    for target in targets:
-        base = _base_label(target)
-        if counts[base.casefold()] == 1:
-            labeled.append(_with_label(target, base))
-            continue
-        if target.ip and target.port:
-            where = f"{target.ip}:{target.port}"
-        elif target.port:
-            where = str(target.port)
-        elif target.ip:
-            where = target.ip
-        else:
-            where = "未填地址"
-        labeled.append(_with_label(target, f"{base}（{where}）"))
+    used: set[str] = set()
+    for index, target in enumerate(targets, 1):
+        label = target.label
+        if counts[label] > 1:
+            label = f"{label}（{target.region}/{target.platform}）"
+            if label in used:
+                label = f"{label}#{index}"
+        used.add(label)
+        labeled.append(_with_label(target, label))
     return labeled
 
 
@@ -199,11 +147,10 @@ def _legacy_items(config: dict[str, Any]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     if any(
         _text(config.get(key))
-        for key in ("server_name", "server_ip", "klei_token")
+        for key in ("server_ip", "server_port", "klei_token")
     ):
         items.append(
             {
-                "name": config.get("server_name"),
                 "ip": config.get("server_ip"),
                 "port": config.get("server_port"),
                 "token": config.get("klei_token"),
@@ -217,7 +164,6 @@ def _legacy_items(config: dict[str, Any]) -> list[dict[str, Any]]:
 
 def parse_targets(config: dict[str, Any]) -> list[Target]:
     """读取统一的服务器列表；旧版配置在没有新列表时自动回退。"""
-    mode = match_mode(config.get("match_mode"))
     default_region = _choice(
         config.get("region"),
         REGION_OPTIONS,
@@ -247,13 +193,7 @@ def parse_targets(config: dict[str, Any]) -> list[Target]:
     for index, item in enumerate(items, 1):
         if not isinstance(item, dict):
             raise TargetError(f"服务器列表第 {index} 项格式不正确，应为对象。")
-        target = _spec(
-            item,
-            mode,
-            index,
-            default_region,
-            default_platform,
-        )
+        target = _spec(item, index, default_region, default_platform)
         if target is None or target.key in seen:
             continue
         seen.add(target.key)
@@ -262,7 +202,7 @@ def parse_targets(config: dict[str, Any]) -> list[Target]:
 
 
 def select_targets(targets: Iterable[Any], query: str) -> list[Any]:
-    """不填就看全部；填序号、房间名或地址只看一个。"""
+    """不填就看全部；填序号、IP 或 IP:端口 只看一个。"""
     ordered = list(targets)
     text = _text(query)
     if not text:
@@ -278,21 +218,14 @@ def select_targets(targets: Iterable[Any], query: str) -> list[Any]:
     exact = [
         target
         for target in ordered
-        if wanted
-        in {
-            target.label.casefold(),
-            target.name.casefold(),
-            target.ip.casefold(),
-        }
+        if wanted in {target.label.casefold(), target.ip.casefold()}
     ]
     if len(exact) == 1:
         return exact
     matches = [
         target
         for target in ordered
-        if wanted in target.label.casefold()
-        or wanted in target.name.casefold()
-        or wanted in target.ip.casefold()
+        if wanted in target.label.casefold() or wanted in target.ip.casefold()
     ]
     if len(matches) == 1:
         return matches

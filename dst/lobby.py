@@ -245,66 +245,29 @@ class LobbyClient:
         *,
         region: str,
         platform: str,
-        name: str,
-        ip: str = "",
-        port: int = 0,
+        ip: str,
+        port: int,
         cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
     ) -> tuple[list[LobbyServer], str]:
-        """返回 (匹配结果, 实际查询到的地区)。"""
-        name = name.strip()
-        ip = ip.strip()
-        regions = list(REGIONS) if region == "auto" else [region]
-        if region != "auto" and region not in REGIONS:
-            regions = [region]
-
-        last_error: Exception | None = None
-        fetched_any = False
-        for current in regions:
-            try:
-                servers = await self.fetch_list(current, platform, cache=cache)
-            except LobbyError as exc:
-                last_error = exc
-                logger.warning(f"查询大厅 {current} 失败：{exc}")
-                continue
-            fetched_any = True
-            matched = match_servers(servers, name=name, ip=ip, port=port)
-            if matched:
-                return matched, current
-
-        if region != "auto":
-            for current in REGIONS:
-                if current == region:
-                    continue
-                try:
-                    servers = await self.fetch_list(current, platform, cache=cache)
-                except LobbyError as exc:
-                    last_error = exc
-                    logger.warning(f"查询大厅 {current} 失败：{exc}")
-                    continue
-                fetched_any = True
-                matched = match_servers(servers, name=name, ip=ip, port=port)
-                if matched:
-                    return matched, current
-
-        # 只有所有地区的列表都请求失败才算“查询失败”；
-        # 只要有一个地区拿到了列表，返回空列表就是真的没找到房间。
-        if not fetched_any and last_error is not None:
-            raise last_error
-        return [], region if region != "auto" else ""
+        """按 IP + 端口查找，返回 (匹配结果, 实际查询到的地区)。"""
+        return await self.find_all_servers(
+            region=region,
+            platform=platform,
+            ip=ip,
+            port=port,
+            cache=cache,
+        )
 
     async def find_all_servers(
         self,
         *,
         region: str,
         platform: str,
-        name: str,
-        ip: str = "",
-        port: int = 0,
-        mode: str = "auto",
+        ip: str,
+        port: int,
         cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
     ) -> tuple[list[LobbyServer], str]:
-        """按模式找出所有匹配房间；auto 地区会汇总所有地区。"""
-        name = name.strip()
+        """按 IP + 端口找出所有匹配房间；auto 地区会汇总所有地区。"""
         ip = ip.strip()
         regions = list(REGIONS) if region == "auto" else [region] + [
             item for item in REGIONS if item != region
@@ -320,9 +283,7 @@ class LobbyClient:
                 logger.warning(f"查询大厅 {current} 失败：{exc}")
                 continue
             fetched_any = True
-            matched = match_servers(
-                servers, name=name, ip=ip, port=port, mode=mode
-            )
+            matched = match_servers(servers, ip=ip, port=port)
             if not matched:
                 continue
             if region != "auto" and current != region:
@@ -339,49 +300,14 @@ class LobbyClient:
 def match_servers(
     servers: list[LobbyServer],
     *,
-    name: str,
-    ip: str = "",
-    port: int = 0,
-    mode: str = "auto",
+    ip: str,
+    port: int,
 ) -> list[LobbyServer]:
-    name_l = name.lower().strip()
+    """只按公网 IP + 精确端口匹配。"""
     ip = ip.strip()
-    if mode == "name":
-        if not name_l:
-            return []
-        return [s for s in servers if name_l in (s.name or "").lower()]
-    if mode == "ip":
-        if not ip:
-            return []
-        return [
-            s
-            for s in servers
-            if s.addr == ip and (not port or s.port == port)
-        ]
-    if mode == "mixed":
-        if not name_l or not ip:
-            return []
-        return [
-            s
-            for s in servers
-            if s.addr == ip
-            and (not port or s.port == port)
-            and name_l in (s.name or "").lower()
-        ]
-
-    results: list[LobbyServer] = []
-    for server in servers:
-        if ip and server.addr != ip:
-            continue
-        if port and server.port != port:
-            continue
-        if name_l and name_l not in (server.name or "").lower():
-            continue
-        if not name_l and not ip and not port:
-            continue
-        results.append(server)
-    exact = [s for s in results if (s.name or "").lower() == name_l]
-    return exact or results
+    if not ip or not 1 <= port <= 65535:
+        return []
+    return [server for server in servers if server.addr == ip and server.port == port]
 
 
 def _int_field(value: Any, fallback: int) -> int:

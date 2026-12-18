@@ -1,52 +1,38 @@
 {
-  "match_mode": {
-    "description": "匹配模式",
-    "type": "string",
-    "hint": "对「服务器列表」中的每一项统一生效。名称模糊查询只使用房间名；IP 配置只使用 IP 和端口；混合模式必须同时填写房间名和 IP。与当前模式无关的字段会自动忽略。",
-    "options": ["name", "ip", "mixed"],
-    "labels": ["名称模糊查询", "IP 配置", "混合模式（名称 + IP）"],
-    "default": "name"
-  },
   "servers": {
-    "description": "服务器列表",
+    "description": "监控房间（IP + 端口）",
     "type": "template_list",
-    "hint": "所有房间统一在这里配置，不再单独设置主服务器。每项按当前匹配模式填写；地区或平台选择「沿用全局」即可。匹配到多个房间时会全部监测并自动去重。",
+    "hint": "每添加一项就监控一个房间。IP 和端口必填；Token 可选，只监听房间上下线时留空即可。",
     "obvious_hint": true,
     "default": [],
     "templates": {
       "server": {
-        "name": "服务器",
-        "hint": "一个房间或一组匹配规则。",
+        "name": "房间",
+        "hint": "一个房间对应一个公网 IP + 公开游戏端口。",
         "items": {
-          "name": {
-            "description": "房间名称",
-            "type": "string",
-            "hint": "名称模糊查询和混合模式必填，支持包含匹配；IP 配置模式忽略此项。",
-            "default": ""
-          },
           "ip": {
-            "description": "服务器 IP",
+            "description": "服务器 IP（必填）",
             "type": "string",
-            "hint": "IP 配置和混合模式必填；名称模糊查询模式忽略此项。同一 IP 有多个房间时可用端口区分。",
+            "hint": "填写玩家连接房间时使用的公网 IP，例如 122.152.192.116。",
             "default": ""
           },
           "port": {
-            "description": "公开游戏端口",
+            "description": "公开游戏端口（必填）",
             "type": "int",
-            "hint": "玩家连接房间用的公开端口，不是分片同步端口或 Steam 查询端口。填 0 不按端口过滤；名称模糊查询模式忽略此项。",
+            "hint": "范围 1～65535，0 无效。填写玩家实际连接的端口，不是分片同步端口或 Steam 查询端口。",
             "default": 0
           },
           "token": {
-            "description": "Klei Token",
+            "description": "Klei Token（可选）",
             "type": "string",
             "secret": true,
-            "hint": "这个房间集群的 cluster_token.txt。不填只能查看人数和季节。",
+            "hint": "只有需要查看玩家名单、推送玩家进出时才需要。留空仍可监控房间上下线和在线人数。",
             "default": ""
           },
           "region": {
             "description": "大厅地区",
             "type": "string",
-            "hint": "默认沿用全局地区，也可为这个房间单独选择。",
+            "hint": "通常选择「沿用全局」。只有服务器在非默认地区时才单独指定。",
             "options": [
               "inherit",
               "auto",
@@ -66,9 +52,9 @@
             "default": "inherit"
           },
           "platform": {
-            "description": "平台",
+            "description": "服务器平台",
             "type": "string",
-            "hint": "默认沿用全局平台，也可为这个房间单独选择。",
+            "hint": "通常选择「沿用全局」。Steam 服选 Steam，WeGame 服选 WeGame / Rail。",
             "options": ["inherit", "Steam", "Rail"],
             "labels": ["沿用全局", "Steam", "WeGame / Rail"],
             "default": "inherit"
@@ -80,7 +66,7 @@
   "region": {
     "description": "默认大厅地区",
     "type": "string",
-    "hint": "服务器列表中选择「沿用全局」时使用此值。不确定就选自动。",
+    "hint": "服务器列表中选择「沿用全局」时使用此值。不确定服务器地区时建议选「自动」。",
     "default": "ap-east-1",
     "options": [
       "auto",
@@ -98,39 +84,41 @@
     ]
   },
   "platform": {
-    "description": "默认平台",
+    "description": "默认服务器平台",
     "type": "string",
-    "hint": "服务器列表中选择「沿用全局」时使用此值。",
+    "hint": "服务器列表中选择「沿用全局」时使用此值，需要与服务器实际平台一致。",
     "default": "Steam",
     "options": ["Steam", "Rail"],
     "labels": ["Steam", "WeGame / Rail"]
   },
+  "notify_online_offline": {
+    "description": "推送房间上线 / 下线",
+    "type": "bool",
+    "hint": "只判断房间是否仍出现在 Klei 公共大厅，不依赖 Token。",
+    "default": true
+  },
+  "notify_join_leave": {
+    "description": "推送玩家进入 / 离开",
+    "type": "bool",
+    "hint": "需要对应房间填写有效 Token，并且大厅返回玩家名单。只监听房间上下线时可以关闭。",
+    "default": true
+  },
   "poll_interval": {
     "description": "轮询间隔（秒）",
     "type": "int",
-    "hint": "太短可能请求大厅很慢。建议 30～90，最小按 15 秒处理。",
+    "hint": "默认 45 秒，建议 30～90 秒，最小按 15 秒处理。实际周期还包含大厅请求耗时。",
     "default": 45
   },
   "offline_threshold": {
-    "description": "连续找不到几次算离线",
+    "description": "连续找不到几次算下线",
     "type": "int",
-    "hint": "大厅刷新偶尔会漏房间，连续几次才判定离线，避免误报。",
+    "hint": "默认 3 次，避免大厅偶发漏房间造成误报。设置为 1 更及时，但更容易误报。",
     "default": 3
   },
   "http_proxy": {
     "description": "HTTP 代理（可选）",
     "type": "string",
-    "hint": "访问 Klei 大厅很慢或失败时填写，例如 http://127.0.0.1:7890",
+    "hint": "大多数情况留空。只有访问 Klei 大厅很慢或失败时才填写，例如 http://127.0.0.1:7890。",
     "default": ""
-  },
-  "notify_join_leave": {
-    "description": "推送玩家进出",
-    "type": "bool",
-    "default": true
-  },
-  "notify_online_offline": {
-    "description": "推送服务器上线 / 离开大厅",
-    "type": "bool",
-    "default": true
   }
 }

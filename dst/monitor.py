@@ -19,7 +19,7 @@ from .lobby import (
     apply_details,
 )
 from .store import PluginStore, format_local_time
-from .targets import RuleKey, Target, TargetError, match_mode, parse_targets
+from .targets import RuleKey, Target, TargetError, parse_targets
 
 RULE_MATCH_CONCURRENCY = 8
 ROOM_DETAIL_CONCURRENCY = 8
@@ -401,6 +401,11 @@ def _host_id(value: str) -> str:
 
 
 def _room_key(server: LobbyServer) -> str:
+    """房间以 host + 公网 IP + 端口为身份，重启更换大厅 row_id 时延续监听状态。"""
+    host = _host_id(str(server.raw.get("host") or ""))
+    if server.addr and server.port:
+        endpoint = f"net:{server.addr}:{server.port}"
+        return f"host:{host}|{endpoint}" if host else endpoint
     if server.row_id:
         return f"id:{server.row_id}"
     if server.addr or server.port:
@@ -422,16 +427,11 @@ def _label_rooms(rooms: list[ResolvedRoom]) -> None:
 
 
 def _missing_targets_message(config: dict[str, Any]) -> str:
-    mode = match_mode(config.get("match_mode"))
-    if mode == "ip":
-        return "当前是 IP 配置模式，请在「服务器列表」中至少添加一项并填写服务器 IP。"
-    if mode == "mixed":
-        return "当前是混合模式，请在「服务器列表」中至少添加一项，并同时填写房间名和服务器 IP。"
-    return "当前是名称模糊查询模式，请在「服务器列表」中至少添加一项并填写房间名。"
+    return "请在「服务器列表」中至少添加一项，并填写服务器 IP 和 1～65535 的有效端口。"
 
 
 class MonitorCoordinator:
-    """按全局规则找出所有匹配房间，按大厅房间 ID 去重后分别监测。"""
+    """按全局规则找出所有匹配房间，按 host + 公网 IP + 端口去重后分别监测。"""
 
     def __init__(self, store: PluginStore) -> None:
         self.store = store
@@ -464,10 +464,8 @@ class MonitorCoordinator:
                     matched, _ = await client.find_all_servers(
                         region=target.region,
                         platform=target.platform,
-                        name=target.name,
                         ip=target.ip,
                         port=target.port,
-                        mode=target.mode,
                         cache=cache,
                     )
                 except LobbyError as exc:
@@ -562,7 +560,7 @@ class MonitorCoordinator:
         if not views:
             if errors:
                 return [], errors[0]
-            return [], "大厅里没找到匹配的房间，请检查匹配模式、地区和平台。"
+            return [], "大厅里没找到匹配的房间，请检查 IP、端口、地区和平台。"
         return views, ""
 
     async def poll(
