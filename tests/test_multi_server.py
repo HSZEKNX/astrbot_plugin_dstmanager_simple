@@ -99,6 +99,22 @@ class ListClient(LobbyClient):
         return rows
 
 
+class RegionListClient(LobbyClient):
+    """按地区返回列表或抛错，用于测试地区回退与 403 处理。"""
+
+    def __init__(self, rows_by_region, failing_regions=()):
+        super().__init__()
+        self.rows_by_region = rows_by_region
+        self.failing_regions = set(failing_regions)
+        self.calls: list[str] = []
+
+    async def fetch_list(self, region, platform, cache=None):
+        self.calls.append(region)
+        if region in self.failing_regions:
+            raise LobbyError(f"大厅列表 HTTP 403（{region}）")
+        return list(self.rows_by_region.get(region, []))
+
+
 def _server(
     row_id: str,
     name: str,
@@ -428,6 +444,64 @@ class LobbyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([len(rows) for rows, _ in results], [1, 1])
         self.assertEqual(client.misses, 1)
+
+    async def test_primary_region_failure_is_not_treated_as_not_found(self) -> None:
+        client = RegionListClient(
+            {"ap-southeast-1": [], "us-east-1": [], "eu-central-1": []},
+            failing_regions={"ap-east-1"},
+        )
+        with self.assertRaises(LobbyError):
+            await client.find_all_servers(
+                region="ap-east-1",
+                platform="Steam",
+                ip="1.1.1.1",
+                port=18000,
+                cache={},
+            )
+
+    async def test_auto_region_partial_failure_without_match_raises(self) -> None:
+        client = RegionListClient(
+            {"ap-southeast-1": [], "us-east-1": [], "eu-central-1": []},
+            failing_regions={"ap-east-1"},
+        )
+        with self.assertRaises(LobbyError):
+            await client.find_all_servers(
+                region="auto",
+                platform="Steam",
+                ip="1.1.1.1",
+                port=18000,
+                cache={},
+            )
+
+    async def test_primary_region_ok_without_match_returns_empty(self) -> None:
+        client = RegionListClient(
+            {"ap-east-1": []},
+            failing_regions={"ap-southeast-1", "us-east-1", "eu-central-1"},
+        )
+        rows, _ = await client.find_all_servers(
+            region="ap-east-1",
+            platform="Steam",
+            ip="1.1.1.1",
+            port=18000,
+            cache={},
+        )
+        self.assertEqual(rows, [])
+
+    async def test_fallback_region_still_finds_room_when_primary_fails(self) -> None:
+        room = LobbyServer(name="A", addr="1.1.1.1", port=18000)
+        client = RegionListClient(
+            {"ap-southeast-1": [room]},
+            failing_regions={"ap-east-1"},
+        )
+        rows, region = await client.find_all_servers(
+            region="ap-east-1",
+            platform="Steam",
+            ip="1.1.1.1",
+            port=18000,
+            cache={},
+        )
+        self.assertEqual(rows, [room])
+        self.assertEqual(region, "ap-southeast-1")
 
 
 class FakeClient:
@@ -793,6 +867,73 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已下线", second[0])
         self.assertNotIn("「B」", second[0])
         self.assertFalse(coordinator.monitors["net:1.1.1.1:18002"].snapshot.found)
+
+    async def test_list_403_does_not_mark_room_offline(self) -> None:
+        room = _server("r1", "A", "1.1.1.1", 18000)
+        client = RegionListClient({"ap-east-1": [room]})
+        config = dict(
+            BASE_CONFIG,
+            offline_threshold=2,
+            servers=[{"ip": "1.1.1.1", "port": 18000}],
+        )
+        coordinator = MonitorCoordinator(Store())
+        await coordinator.poll(config, client)
+        key = next(iter(coordinator.monitors))
+        self.assertTrue(coordinator.monitors[key].snapshot.found)
+
+        client.failing_regions.add("ap-east-1")
+        client.rows_by_region = {}
+        for _ in range(3):
+            self.assertEqual(await coordinator.poll(config, client), [])
+        self.assertTrue(coordinator.monitors[key].snapshot.found)
+
+    async def test_detail_403_keeps_snapshot_and_resumes_pushes(self) -> None:
+        class DetailFailClient(FakeClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.fail_details = False
+
+            async def fetch_details(self, region, row_id, token):
+                if self.fail_details:
+                    raise LobbyError("无法读取房间详情：大厅详情 HTTP 403")
+                return await super().fetch_details(region, row_id, token)
+
+        rows = [_server("r1", "A", "1.1.1.1", 18000, host="pds-g^KU_a^")]
+        rows[0].connected = 1
+        client = DetailFailClient(rows)
+        client.players["r1"] = [_player("Alice", "KU_alice")]
+        config = dict(
+            BASE_CONFIG,
+            servers=[
+                {
+                    "ip": "1.1.1.1",
+                    "port": 18000,
+                    "token": "pds-g^KU_a^one",
+                }
+            ],
+        )
+        coordinator = MonitorCoordinator(Store())
+        await coordinator.poll(config, client)
+        key = next(iter(coordinator.monitors))
+        self.assertEqual(
+            set(coordinator.monitors[key].snapshot.players), {"KU_alice"}
+        )
+
+        client.fail_details = True
+        client.players["r1"] = [
+            _player("Alice", "KU_alice"),
+            _player("Bob", "KU_bob"),
+        ]
+        self.assertEqual(await coordinator.poll(config, client), [])
+        self.assertEqual(
+            set(coordinator.monitors[key].snapshot.players), {"KU_alice"}
+        )
+
+        client.fail_details = False
+        messages = await coordinator.poll(config, client)
+        self.assertTrue(
+            any("Bob" in text and "进入服务器" in text for text in messages)
+        )
 
     async def test_restart_with_new_row_id_reuses_host_ip_port_monitor(self) -> None:
         config = dict(

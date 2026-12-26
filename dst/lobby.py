@@ -323,22 +323,29 @@ class LobbyClient:
         port: int,
         cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
     ) -> tuple[list[LobbyServer], str]:
-        """按 IP + 端口找出所有匹配房间；auto 地区会汇总所有地区。"""
+        """按 IP + 端口找出所有匹配房间；auto 地区会汇总所有地区。
+
+        指定地区列表请求失败时，其他地区只是用来兜底查找房间；兜底也没找到
+        时必须把错误抛出去，不能当作“房间不在大厅”，否则会把 403/超时误判成
+        房间下线并清空进出快照。
+        """
         ip = ip.strip()
         regions = list(REGIONS) if region == "auto" else [region] + [
             item for item in REGIONS if item != region
         ]
         collected: list[LobbyServer] = []
         last_error: Exception | None = None
-        fetched_any = False
+        primary_ok = False
         for current in regions:
+            is_primary = region != "auto" and current == region
             try:
                 servers = await self.fetch_list(current, platform, cache=cache)
             except LobbyError as exc:
-                last_error = exc
+                last_error = last_error or exc
                 logger.warning(f"查询大厅 {current} 失败：{exc}")
                 continue
-            fetched_any = True
+            if is_primary:
+                primary_ok = True
             matched = match_servers(servers, ip=ip, port=port)
             logger.debug(
                 f"大厅匹配：region={current} platform={platform} "
@@ -346,7 +353,7 @@ class LobbyClient:
             )
             if not matched:
                 continue
-            if region != "auto" and current != region:
+            if region != "auto" and not is_primary:
                 # 指定地区没找到才回退其他地区，回退时保持原来的查找范围。
                 logger.info(
                     f"指定地区 {region} 未找到 {ip}:{port}，回退到地区 {current}"
@@ -355,8 +362,10 @@ class LobbyClient:
             collected.extend(matched)
             if region != "auto":
                 return collected, current
-        if not fetched_any and last_error is not None:
-            raise last_error
+        if not collected and last_error is not None:
+            # auto 模式或指定地区本身失败：没找到不能算“房间不在大厅”。
+            if region == "auto" or not primary_ok:
+                raise last_error
         return collected, region if region != "auto" else ""
 
 
