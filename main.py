@@ -7,7 +7,7 @@ from astrbot.api.star import Context, Star, register
 
 try:
     from dst.lobby import LobbyClient
-    from dst.log import log_file_path, logger
+    from dst.log import logger
     from dst.monitor import (
         MonitorCoordinator,
         format_online_players,
@@ -18,7 +18,7 @@ try:
     from dst.targets import TargetError, select_targets
 except ImportError:  # AstrBot 把插件当包加载时
     from .dst.lobby import LobbyClient
-    from .dst.log import log_file_path, logger
+    from .dst.log import logger
     from .dst.monitor import (
         MonitorCoordinator,
         format_online_players,
@@ -78,10 +78,6 @@ class Main(Star):
             f"推送进出={'开' if self.config.get('notify_join_leave', True) else '关'}，"
             f"代理={'已配置' if proxy else '未使用'}"
         )
-        try:
-            logger.info(f"插件日志文件：{log_file_path()}")
-        except Exception:
-            pass
 
     async def terminate(self):
         if self._task:
