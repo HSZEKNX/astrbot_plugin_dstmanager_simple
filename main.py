@@ -1,11 +1,13 @@
 import asyncio
+import time
 
-from astrbot.api import AstrBotConfig, logger
+from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 
 try:
     from dst.lobby import LobbyClient
+    from dst.log import log_file_path, logger
     from dst.monitor import (
         MonitorCoordinator,
         format_online_players,
@@ -16,6 +18,7 @@ try:
     from dst.targets import TargetError, select_targets
 except ImportError:  # AstrBot 把插件当包加载时
     from .dst.lobby import LobbyClient
+    from .dst.log import log_file_path, logger
     from .dst.monitor import (
         MonitorCoordinator,
         format_online_players,
@@ -49,7 +52,7 @@ _QUERY_COMMAND_ALIASES = {
     "astrbot_plugin_dst",
     "Kur0Ai1uro",
     "饥荒联机版助手：多房间监测、并发查询、玩家进出推送",
-    "1.7.2",
+    "1.7.3",
 )
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -63,7 +66,22 @@ class Main(Star):
 
     async def initialize(self):
         self._task = asyncio.create_task(self._monitor_loop())
-        logger.info("饥荒助手已启动监测任务")
+        interval = max(15, int(self.config.get("poll_interval") or 45))
+        threshold = max(1, int(self.config.get("offline_threshold") or 3))
+        proxy = str(self.config.get("http_proxy") or "").strip()
+        servers = self.config.get("servers")
+        server_count = len(servers) if isinstance(servers, list) else 0
+        logger.info(
+            f"饥荒助手已启动监测任务：服务器 {server_count} 个，"
+            f"轮询间隔 {interval} 秒，离线阈值 {threshold} 次，"
+            f"推送上下线={'开' if self.config.get('notify_online_offline', True) else '关'}，"
+            f"推送进出={'开' if self.config.get('notify_join_leave', True) else '关'}，"
+            f"代理={'已配置' if proxy else '未使用'}"
+        )
+        try:
+            logger.info(f"插件日志文件：{log_file_path()}")
+        except Exception:
+            pass
 
     async def terminate(self):
         if self._task:
@@ -76,6 +94,7 @@ class Main(Star):
         if self._client:
             await self._client.close()
             self._client = None
+        logger.info("饥荒助手已停止监测任务")
 
     async def _ensure_client(self) -> LobbyClient:
         proxy = str(self.config.get("http_proxy") or "").strip()
@@ -84,13 +103,19 @@ class Main(Star):
                 await self._client.close()
             self._client = LobbyClient(proxy)
             self._client_proxy = proxy
+            logger.info(
+                f"大厅客户端已创建：代理={'已配置' if proxy else '未使用'}"
+            )
         return self._client
 
     async def _monitor_loop(self):
+        round_no = 0
         while True:
             interval = 45
+            round_no += 1
             try:
                 interval = max(15, int(self.config.get("poll_interval") or 45))
+                logger.debug(f"开始第 {round_no} 轮轮询")
                 messages = await self.monitor.poll(
                     self.config, await self._ensure_client()
                 )
@@ -105,6 +130,7 @@ class Main(Star):
     async def _broadcast(self, text: str):
         sessions = self.store.list_subscriptions()
         if not sessions:
+            logger.debug("有推送消息，但没有已订阅的会话，跳过发送")
             return
         for umo in sessions:
             try:
@@ -115,6 +141,8 @@ class Main(Star):
                 sent = await self.context.send_message(umo, chain)
                 if sent is False:
                     logger.warning(f"订阅会话没有对应的消息平台，推送被跳过：{umo}")
+                else:
+                    logger.debug(f"已推送消息到订阅会话：{umo}")
             except Exception as exc:
                 logger.warning(f"向订阅会话推送失败：{umo}：{exc}")
 
@@ -127,14 +155,26 @@ class Main(Star):
         return (first or raw).strip()
 
     async def _query_selected(self, event: AstrMessageEvent, first: str, command: str):
+        started = time.monotonic()
+        selector = self._selector(event, first, command)
+        logger.info(f"收到查询指令：{command}（房间参数：{selector or '全部'}）")
         client = await self._ensure_client()
         rooms, error = await self.monitor.query(self.config, client)
         if error:
+            logger.info(
+                f"查询指令 {command} 失败，耗时 "
+                f"{(time.monotonic() - started) * 1000:.0f}ms：{error}"
+            )
             return rooms, [], error
         try:
-            selected = select_targets(rooms, self._selector(event, first, command))
+            selected = select_targets(rooms, selector)
         except TargetError as exc:
+            logger.info(f"查询指令 {command} 参数无法匹配房间：{exc}")
             return rooms, [], str(exc)
+        logger.debug(
+            f"查询指令 {command} 选中 {len(selected)}/{len(rooms)} 个房间："
+            f"{'、'.join(view.label for view in selected)}"
+        )
         return rooms, selected, ""
 
     def _section(self, label: str, text: str, show_label: bool) -> str:
@@ -189,9 +229,11 @@ class Main(Star):
     @filter.command("饥荒订阅", alias={"dst_subscribe"})
     async def cmd_subscribe(self, event: AstrMessageEvent):
         """管理员：订阅本会话的进出推送"""
+        target = _subscription_target(event)
         status = await self.store.bind_subscription(
-            _subscription_target(event), str(event.unified_msg_origin or "")
+            target, str(event.unified_msg_origin or "")
         )
+        logger.info(f"订阅请求：{target}（结果：{status}）")
         if status == "added":
             yield self._md(event, "**已订阅**\n\n进出变化会推到这个会话。")
         elif status == "rebound":
@@ -206,9 +248,11 @@ class Main(Star):
     @filter.command("饥荒取消订阅", alias={"dst_unsubscribe"})
     async def cmd_unsubscribe(self, event: AstrMessageEvent):
         """管理员：取消当前群的推送"""
+        target = _subscription_target(event)
         removed = await self.store.remove_subscription(
-            _subscription_target(event), str(event.unified_msg_origin or "")
+            target, str(event.unified_msg_origin or "")
         )
+        logger.info(f"取消订阅请求：{target}（结果：{'已取消' if removed else '本来未订阅'}）")
         if removed:
             yield self._md(event, "**已取消订阅**")
         else:

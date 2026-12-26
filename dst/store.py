@@ -8,9 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import logger
-
 from .lobby import KU_ID, LobbyPlayer
+from .log import logger
 
 PLUGIN_NAME = "astrbot_plugin_dst"
 PLUGIN_DIR = Path(__file__).resolve().parent.parent

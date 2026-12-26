@@ -2,3 +2,4 @@ __pycache__/
 *.py[cod]
 tests/token.txt
 astrbot_plugin_dst.zip
+runtime_data/

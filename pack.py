@@ -20,6 +20,7 @@ INCLUDE_FILES = [
     "dst/__init__.py",
     "dst/i18n.py",
     "dst/lobby.py",
+    "dst/log.py",
     "dst/monitor.py",
     "dst/store.py",
     "dst/targets.py",

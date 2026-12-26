@@ -5,10 +5,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
-
-from astrbot.api import logger
 
 from .i18n import character_name, season_name, status_mode_intent
 from .lobby import (
@@ -18,6 +17,7 @@ from .lobby import (
     LobbyServer,
     apply_details,
 )
+from .log import logger
 from .store import PluginStore
 from .targets import RuleKey, Target, TargetError, parse_targets
 
@@ -74,16 +74,31 @@ async def load_server_details(
     """复制大厅条目并读取详情；列表缓存里的原对象保持不变。"""
     server = copy.deepcopy(server)
     token_warning = ""
+    room_desc = (
+        f"「{server.name or server.addr}」"
+        f"（{server.addr}:{server.port}，region={server.region}，"
+        f"row_id={server.row_id}）"
+    )
     if token and server.row_id:
+        started = time.monotonic()
         try:
             details = await client.fetch_details(server.region, server.row_id, token)
             apply_details(server, details)
             store.enrich_players(server.players)
+            elapsed = (time.monotonic() - started) * 1000
+            logger.debug(
+                f"读取房间详情成功：{room_desc}，在线 "
+                f"{server.player_count}/{server.max_connections or '?'}，"
+                f"耗时 {elapsed:.0f}ms"
+            )
         except LobbyError as exc:
             token_warning = str(exc)
-            logger.warning(f"读取房间详情失败：{exc}")
+            logger.warning(f"读取房间详情失败：{room_desc}：{exc}")
     elif not token:
         token_warning = "未配置 Token，无法显示玩家详情和谁进谁出。"
+        logger.debug(f"房间未配置 Token，仅监测人数：{room_desc}")
+    else:
+        logger.debug(f"房间缺少大厅 row_id，跳过详情：{room_desc}")
     return FetchResult(server=server, token_warning=token_warning)
 
 
@@ -119,6 +134,10 @@ class ServerMonitor:
         threshold = max(1, int(config.get("offline_threshold") or 3))
         self.snapshot.missing_streak += 1
         if self.snapshot.missing_streak < threshold:
+            logger.debug(
+                f"房间本轮未找到（连续 {self.snapshot.missing_streak}/{threshold} 次）："
+                f"{self.last_server.name if self.last_server else '未知房间'}"
+            )
             return []
         was_found = self.snapshot.found
         self.snapshot.found = False
@@ -129,6 +148,9 @@ class ServerMonitor:
         self.snapshot.connected = 0
         if was_found and bool(config.get("notify_online_offline", True)):
             title = (self.last_server.name if self.last_server else "") or "目标房间"
+            logger.info(
+                f"房间连续 {threshold} 次未在大厅找到，判定下线：「{title}」"
+            )
             return [
                 f"**[饥荒]** 「{md_escape(title)}」**已下线**（可能关服、重启或未公开）。"
             ]
@@ -180,6 +202,11 @@ class ServerMonitor:
 
         if just_online:
             if notify_online:
+                logger.info(
+                    f"房间已上线：「{server.name}」"
+                    f"（{server.addr}:{server.port}，"
+                    f"{server.player_count}/{server.max_connections or '?'}）"
+                )
                 messages.append(_online_appearance(server))
             self.last_server = server
             self.snapshot = Snapshot(
@@ -251,6 +278,12 @@ class ServerMonitor:
                 next_pending_absent[key] = misses
 
         if notify_join:
+            if joined or left or brief or renames or swaps:
+                logger.info(
+                    f"房间人员变化：「{server.name}」进入 {len(joined)}，"
+                    f"离开 {len(left)}，进入后离开 {len(brief)}，"
+                    f"改名 {len(renames)}，换角色 {len(swaps)}"
+                )
             lines: list[str] = []
             lines.extend(
                 f"**[饥荒]** {md_escape(new)} **已改名**（{md_escape(old)} → {md_escape(new)}）"
@@ -497,16 +530,29 @@ class MonitorCoordinator:
 
         ordered = list(rooms.values())
         _label_rooms(ordered)
+        logger.debug(
+            f"大厅发现完成：规则 {len(targets)} 条，匹配房间 {len(ordered)} 个，"
+            f"查询失败规则 {len(failed)} 条"
+        )
+        for room in ordered:
+            logger.debug(
+                f"匹配房间：{room.label}（{room.server.addr}:{room.server.port}，"
+                f"region={room.server.region}，row_id={room.server.row_id}，"
+                f"Token={'已配置' if room.token else '未配置'}）"
+            )
         return ordered, rule_matches, failed, errors
 
     async def query(
         self, config: dict[str, Any], client: LobbyClient
     ) -> tuple[list[RoomView], str]:
+        started = time.monotonic()
         try:
             targets = parse_targets(config)
         except TargetError as exc:
+            logger.warning(f"查询配置有误：{exc}")
             return [], str(exc)
         if not targets:
+            logger.warning("查询失败：服务器列表为空")
             return [], _missing_targets_message(config)
         cache: LobbyCache = {}
         rooms, _, _, errors = await self._discover(targets, client, cache)
@@ -542,20 +588,40 @@ class MonitorCoordinator:
             if view is not None:
                 views.append(view)
         if not views:
-            if errors:
-                return [], errors[0]
-            return [], "大厅里没找到匹配的房间，请检查 IP、端口、地区和平台。"
+            message = (
+                errors[0]
+                if errors
+                else "大厅里没找到匹配的房间，请检查 IP、端口、地区和平台。"
+            )
+            logger.warning(
+                f"查询失败：规则 {len(targets)} 条，匹配房间 {len(rooms)} 个，"
+                f"耗时 {(time.monotonic() - started) * 1000:.0f}ms：{message}"
+            )
+            return [], message
+        elapsed = (time.monotonic() - started) * 1000
+        labels = "、".join(view.label for view in views)
+        logger.info(
+            f"查询完成：返回 {len(views)} 个房间（{labels}），耗时 {elapsed:.0f}ms"
+        )
+        for view in views:
+            if view.token_warning:
+                logger.debug(
+                    f"查询房间「{view.label}」提示：{view.token_warning}"
+                )
         return views, ""
 
     async def poll(
         self, config: dict[str, Any], client: LobbyClient
     ) -> list[str]:
+        started = time.monotonic()
         try:
             targets = parse_targets(config)
         except TargetError as exc:
             logger.warning(f"服务器配置有误，已暂停本轮监测：{exc}")
             return []
         if not targets:
+            if self.monitors:
+                logger.info("服务器列表为空，停止全部房间监测")
             self.rule_rooms.clear()
             self.monitors.clear()
             self.labels.clear()
@@ -589,6 +655,8 @@ class MonitorCoordinator:
                 continue
             rule_owners = owners.get(key, set())
             if not rule_owners:
+                label = self.labels.get(key, key)
+                logger.info(f"停止监测房间：{label}（不再匹配任何规则）")
                 del self.monitors[key]
                 self.labels.pop(key, None)
                 continue
@@ -612,6 +680,12 @@ class MonitorCoordinator:
             if monitor is None:
                 monitor = ServerMonitor(self.store)
                 self.monitors[room.key] = monitor
+                logger.info(
+                    f"开始监测房间：{room.label}"
+                    f"（{room.server.addr}:{room.server.port}，"
+                    f"region={room.server.region}，"
+                    f"Token={'已配置' if room.token else '未配置'}）"
+                )
             self.labels[room.key] = room.label
             async with semaphore:
                 try:
@@ -635,6 +709,11 @@ class MonitorCoordinator:
             if many:
                 texts = [tag_message(text, room.label) for text in texts]
             messages.extend(texts)
+        elapsed = (time.monotonic() - started) * 1000
+        logger.info(
+            f"轮询完成：匹配房间 {len(rooms)} 个，失败规则 {len(failed)} 条，"
+            f"生成推送 {len(messages)} 条，耗时 {elapsed:.0f}ms"
+        )
         return messages
 
 

@@ -6,13 +6,25 @@ import asyncio
 import gzip
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
-from astrbot.api import logger
+
+from .log import logger
 
 _NETWORK_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError)
+
+
+def _snippet(text: str, secret: str = "", limit: int = 200) -> str:
+    """把响应体压成单行短文本用于日志和错误提示，并抹掉 Token。"""
+    cleaned = " ".join(str(text or "").split())
+    if secret:
+        cleaned = cleaned.replace(secret, "***")
+    if len(cleaned) > limit:
+        return cleaned[:limit] + "…"
+    return cleaned
 
 REGIONS = ("ap-east-1", "ap-southeast-1", "us-east-1", "eu-central-1")
 LIST_URL = "https://lobby-v2-cdn.klei.com/{region}-{platform}.json.gz"
@@ -146,20 +158,41 @@ class LobbyClient:
             url = LIST_URL.format(region=region, platform=platform)
             raw: bytes | None = None
             last_exc: BaseException | None = None
+            logger.debug(f"下载大厅列表：{region}/{platform}（{url}）")
+            started = time.monotonic()
             for attempt in range(2):
                 session = await self._session_get()
                 try:
                     async with session.get(url, proxy=self._proxy) as resp:
                         if resp.status != 200:
-                            raise LobbyError(f"大厅列表 HTTP {resp.status}（{region}）")
+                            try:
+                                body = _snippet(await resp.text())
+                            except Exception:
+                                body = ""
+                            retry_after = resp.headers.get("Retry-After") or ""
+                            hint = f"，Retry-After={retry_after}" if retry_after else ""
+                            detail = f"：{body}" if body else ""
+                            logger.warning(
+                                f"大厅列表请求失败：HTTP {resp.status}"
+                                f"（{region}/{platform}，{url}{hint}）{detail}"
+                            )
+                            raise LobbyError(
+                                f"大厅列表 HTTP {resp.status}（{region}）{detail}"
+                            )
                         raw = await resp.read()
                     break
                 except _NETWORK_ERRORS as exc:
                     last_exc = exc
                     await self.close()
                     if attempt == 0:
-                        logger.warning(f"大厅列表超时或请求失败，将重试一次：{exc}")
+                        logger.warning(
+                            f"大厅列表超时或请求失败，将重试一次："
+                            f"{region}/{platform}：{exc}"
+                        )
                         continue
+                    logger.warning(
+                        f"大厅列表请求最终失败：{region}/{platform}：{exc}"
+                    )
                     raise LobbyError(f"大厅列表超时或请求失败：{exc}") from exc
             if raw is None:
                 raise LobbyError(f"大厅列表超时或请求失败：{last_exc}") from last_exc
@@ -168,10 +201,14 @@ class LobbyClient:
             try:
                 payload = json.loads(text)
             except json.JSONDecodeError as exc:
+                logger.warning(f"大厅列表不是合法 JSON（{region}/{platform}）：{exc}")
                 raise LobbyError(f"大厅列表不是合法 JSON：{exc}") from exc
 
             rows = payload.get("GET", payload) if isinstance(payload, dict) else payload
             if not isinstance(rows, list):
+                logger.warning(
+                    f"大厅列表格式异常（{region}/{platform}）：{_snippet(text)}"
+                )
                 raise LobbyError("大厅列表格式异常")
 
             servers: list[LobbyServer] = []
@@ -180,6 +217,11 @@ class LobbyClient:
                     servers.append(_server_from_list_item(item, region, platform))
             if cache is not None:
                 cache[cache_key] = servers
+            elapsed = (time.monotonic() - started) * 1000
+            logger.debug(
+                f"大厅列表下载完成：{region}/{platform}，{len(servers)} 个房间，"
+                f"{len(raw)} 字节，耗时 {elapsed:.0f}ms"
+            )
             return servers
 
     async def fetch_details(
@@ -199,8 +241,13 @@ class LobbyClient:
             },
         ]
         last_error = "未知错误"
-        for payload in payloads:
+        for index, payload in enumerate(payloads, 1):
             session = await self._session_get()
+            logger.debug(
+                f"读取房间详情：region={region} row_id={row_id} "
+                f"请求格式={index}/{len(payloads)}（{url}）"
+            )
+            started = time.monotonic()
             try:
                 async with session.post(
                     url,
@@ -210,7 +257,16 @@ class LobbyClient:
                 ) as resp:
                     text = await resp.text()
                     if resp.status != 200:
-                        last_error = f"大厅详情 HTTP {resp.status}"
+                        body = _snippet(text, secret=token)
+                        retry_after = resp.headers.get("Retry-After") or ""
+                        hint = f"，Retry-After={retry_after}" if retry_after else ""
+                        detail = f"：{body}" if body else ""
+                        logger.warning(
+                            f"房间详情请求失败：HTTP {resp.status}"
+                            f"（region={region} row_id={row_id} "
+                            f"请求格式={index}/{len(payloads)}{hint}）{detail}"
+                        )
+                        last_error = f"大厅详情 HTTP {resp.status}{detail}"
                         continue
                     data = json.loads(text)
             except (
@@ -220,6 +276,10 @@ class LobbyClient:
                 json.JSONDecodeError,
             ) as exc:
                 last_error = str(exc)
+                logger.warning(
+                    f"房间详情请求异常：region={region} row_id={row_id} "
+                    f"请求格式={index}/{len(payloads)}：{exc}"
+                )
                 if isinstance(exc, _NETWORK_ERRORS):
                     await self.close()
                 continue
@@ -227,17 +287,31 @@ class LobbyClient:
             if isinstance(data, dict) and data.get("error"):
                 last_error = str(data.get("error"))
                 if "TOKEN" in last_error.upper() or "AUTH" in last_error.upper():
+                    logger.warning(
+                        f"房间详情鉴权失败：region={region} row_id={row_id}："
+                        f"{last_error}"
+                    )
                     raise LobbyError(
                         f"Token 无效或过期（{last_error}）。请检查 cluster_token.txt。"
                     )
+                logger.warning(
+                    f"房间详情返回错误：region={region} row_id={row_id}："
+                    f"{_snippet(last_error, secret=token)}"
+                )
                 continue
 
             rows = data.get("GET") if isinstance(data, dict) else None
             if isinstance(rows, list) and rows:
                 first = rows[0]
                 if isinstance(first, dict):
+                    elapsed = (time.monotonic() - started) * 1000
+                    logger.debug(
+                        f"房间详情读取完成：region={region} row_id={row_id}，"
+                        f"耗时 {elapsed:.0f}ms"
+                    )
                     return first
             last_error = "详情返回为空"
+            logger.warning(f"房间详情返回为空：region={region} row_id={row_id}")
         raise LobbyError(f"无法读取房间详情：{last_error}")
 
     async def find_all_servers(
@@ -266,10 +340,17 @@ class LobbyClient:
                 continue
             fetched_any = True
             matched = match_servers(servers, ip=ip, port=port)
+            logger.debug(
+                f"大厅匹配：region={current} platform={platform} "
+                f"{ip}:{port} 命中 {len(matched)} 个房间"
+            )
             if not matched:
                 continue
             if region != "auto" and current != region:
                 # 指定地区没找到才回退其他地区，回退时保持原来的查找范围。
+                logger.info(
+                    f"指定地区 {region} 未找到 {ip}:{port}，回退到地区 {current}"
+                )
                 return matched, current
             collected.extend(matched)
             if region != "auto":
