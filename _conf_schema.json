@@ -63,6 +63,38 @@
       }
     }
   },
+  "subscriptions": {
+    "description": "会话订阅列表（后台查看 / 修改）",
+    "type": "template_list",
+    "hint": "每个会话一条：target 是会话标识（如 aiocqhttp:GroupMessage:123456），status=是否接收房间状态，join=是否接收玩家进出。在后台修改保存后生效；/饥荒订阅 指令也会同步更新这里。",
+    "default": [],
+    "templates": {
+      "subscription": {
+        "name": "会话订阅",
+        "hint": "一个群或私聊的订阅设置。",
+        "items": {
+          "target": {
+            "description": "会话标识",
+            "type": "string",
+            "hint": "平台:消息类型:群号/用户号，例如 aiocqhttp:GroupMessage:123456。",
+            "default": ""
+          },
+          "status": {
+            "description": "房间状态",
+            "type": "bool",
+            "hint": "推送房间上线 / 下线和人数变化。",
+            "default": true
+          },
+          "join": {
+            "description": "玩家进出",
+            "type": "bool",
+            "hint": "推送玩家进入 / 离开。",
+            "default": true
+          }
+        }
+      }
+    }
+  },
   "region": {
     "description": "默认大厅地区",
     "type": "string",

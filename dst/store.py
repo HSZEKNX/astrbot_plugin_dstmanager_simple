@@ -79,12 +79,18 @@ class PluginStore:
         self._subs_path = self._dir / "subscriptions.json"
         self._lock = asyncio.Lock()
         self.subscriptions: list[Subscription] = []
+        self.config_synced = False
         self._load_subscriptions()
         self.ku_by_name: dict[str, str] = {}
         self._load_ku_maps()
 
     def _load_subscriptions(self) -> None:
         raw_subs = self._load_json(self._subs_path, {"sessions": []})
+        self.config_synced = (
+            _to_bool(raw_subs.get("config_synced"), False)
+            if isinstance(raw_subs, dict)
+            else False
+        )
         sessions = raw_subs.get("sessions", []) if isinstance(raw_subs, dict) else []
         legacy = False
         loaded: list[Subscription] = []
@@ -252,6 +258,12 @@ class PluginStore:
             for sub in self.subscriptions
         ]
 
+    def _subscriptions_payload(self) -> dict[str, Any]:
+        return {
+            "sessions": self._serialize_subscriptions(),
+            "config_synced": getattr(self, "config_synced", False),
+        }
+
     def _migrate_subscriptions(self, force_write: bool = False) -> None:
         folded: list[Subscription] = []
         index: dict[str, Subscription] = {}
@@ -283,7 +295,7 @@ class PluginStore:
         try:
             self._subs_path.write_text(
                 json.dumps(
-                    {"sessions": self._serialize_subscriptions()},
+                    self._subscriptions_payload(),
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -291,6 +303,23 @@ class PluginStore:
             )
         except OSError as exc:
             logger.warning(f"整理订阅会话失败：{exc}")
+
+    async def replace_subscriptions(
+        self, entries: list[Subscription], *, config_synced: bool = True
+    ) -> None:
+        """用配置里的订阅列表整体替换当前订阅。"""
+        cleaned: list[Subscription] = []
+        seen: set[str] = set()
+        for sub in entries:
+            canon = canonical_umo(sub.target)
+            if not canon or canon in seen:
+                continue
+            seen.add(canon)
+            cleaned.append(Subscription(canon, status=sub.status, join=sub.join))
+        async with self._lock:
+            self.subscriptions = cleaned
+            self.config_synced = config_synced
+            await self._write_json(self._subs_path, self._subscriptions_payload())
 
     def list_subscription_settings(self) -> list[Subscription]:
         seen: set[str] = set()
@@ -360,7 +389,7 @@ class PluginStore:
             if changed:
                 await self._write_json(
                     self._subs_path,
-                    {"sessions": self._serialize_subscriptions()},
+                    self._subscriptions_payload(),
                 )
             if previous is None:
                 return "rebound" if had_stale or (before_keys - after_keys) else "added"
@@ -387,6 +416,6 @@ class PluginStore:
             self.subscriptions = kept
             await self._write_json(
                 self._subs_path,
-                {"sessions": self._serialize_subscriptions()},
+                self._subscriptions_payload(),
             )
             return True

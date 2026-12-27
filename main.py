@@ -9,13 +9,13 @@ try:
     from dst.lobby import LobbyClient
     from dst.log import logger
     from dst.monitor import MonitorCoordinator, format_status, md_escape
-    from dst.store import PluginStore
+    from dst.store import PluginStore, Subscription, canonical_umo
     from dst.targets import TargetError, select_targets
 except ImportError:  # AstrBot 把插件当包加载时
     from .dst.lobby import LobbyClient
     from .dst.log import logger
     from .dst.monitor import MonitorCoordinator, format_status, md_escape
-    from .dst.store import PluginStore
+    from .dst.store import PluginStore, Subscription, canonical_umo
     from .dst.targets import TargetError, select_targets
 
 
@@ -61,6 +61,7 @@ class Main(Star):
         self._task: asyncio.Task | None = None
 
     async def initialize(self):
+        await self._sync_subscriptions_from_config()
         self._task = asyncio.create_task(self._monitor_loop())
         interval = max(15, int(self.config.get("poll_interval") or 45))
         threshold = max(1, int(self.config.get("offline_threshold") or 3))
@@ -69,6 +70,7 @@ class Main(Star):
         server_count = len(servers) if isinstance(servers, list) else 0
         logger.info(
             f"饥荒助手已启动监测任务：服务器 {server_count} 个，"
+            f"订阅会话 {len(self.store.list_subscription_settings())} 个，"
             f"轮询间隔 {interval} 秒，离线阈值 {threshold} 次，"
             f"推送上下线={'开' if self.config.get('notify_online_offline', True) else '关'}，"
             f"推送进出={'开' if self.config.get('notify_join_leave', True) else '关'}，"
@@ -87,6 +89,89 @@ class Main(Star):
             await self._client.close()
             self._client = None
         logger.info("饥荒助手已停止监测任务")
+
+    def _config_subscriptions(self) -> list[Subscription] | None:
+        raw = self.config.get("subscriptions")
+        if not isinstance(raw, list):
+            return None
+        entries: list[Subscription] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            target = str(item.get("target") or "").strip()
+            if not target:
+                continue
+            canon = canonical_umo(target)
+            if not canon or canon in seen:
+                continue
+            seen.add(canon)
+            entries.append(
+                Subscription(
+                    canon,
+                    status=_config_bool(item.get("status"), True),
+                    join=_config_bool(item.get("join"), True),
+                )
+            )
+        return entries
+
+    @staticmethod
+    def _subscription_snapshot(
+        entries: list[Subscription],
+    ) -> list[tuple[str, bool, bool]]:
+        return [(sub.target, sub.status, sub.join) for sub in entries]
+
+    async def _sync_subscriptions_from_config(self) -> None:
+        config_entries = self._config_subscriptions()
+        if config_entries is None:
+            return
+        store_entries = self.store.list_subscription_settings()
+        if not self.store.config_synced:
+            if config_entries:
+                await self.store.replace_subscriptions(
+                    config_entries, config_synced=True
+                )
+                logger.info(
+                    f"已从 AstrBot 配置载入 {len(config_entries)} 个会话订阅"
+                )
+            else:
+                await self.store.replace_subscriptions(
+                    store_entries, config_synced=True
+                )
+                await self._save_subscriptions_to_config()
+                if store_entries:
+                    logger.info(
+                        f"已把 {len(store_entries)} 个已有订阅同步到 AstrBot 配置"
+                    )
+            return
+        if self._subscription_snapshot(
+            config_entries
+        ) != self._subscription_snapshot(store_entries):
+            await self.store.replace_subscriptions(
+                config_entries, config_synced=True
+            )
+            logger.info(
+                f"已从 AstrBot 配置更新会话订阅：{len(config_entries)} 个"
+            )
+
+    async def _save_subscriptions_to_config(self) -> None:
+        entries = self.store.list_subscription_settings()
+        desired = [
+            {"target": sub.target, "status": sub.status, "join": sub.join}
+            for sub in entries
+        ]
+        if self.config.get("subscriptions") == desired:
+            return
+        self.config["subscriptions"] = desired
+        save = getattr(self.config, "save_config", None)
+        if not callable(save):
+            return
+        try:
+            result = save()
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as exc:
+            logger.warning(f"保存订阅到 AstrBot 配置失败：{exc}")
 
     async def _ensure_client(self) -> LobbyClient:
         proxy = str(self.config.get("http_proxy") or "").strip()
@@ -107,6 +192,10 @@ class Main(Star):
             round_no += 1
             try:
                 interval = max(15, int(self.config.get("poll_interval") or 45))
+                try:
+                    await self._sync_subscriptions_from_config()
+                except Exception as exc:
+                    logger.warning(f"同步订阅配置失败：{exc}")
                 logger.debug(f"开始第 {round_no} 轮轮询")
                 messages = await self.monitor.poll(
                     self.config, await self._ensure_client()
@@ -235,6 +324,7 @@ class Main(Star):
             join=want_join,
         )
         logger.info(f"订阅请求：{target}（内容：{label}，结果：{status}）")
+        await self._save_subscriptions_to_config()
         if status == "added":
             yield self._md(event, f"**已订阅**\n\n订阅内容：{label}")
         elif status == "updated":
@@ -258,6 +348,7 @@ class Main(Star):
         )
         logger.info(f"取消订阅请求：{target}（结果：{'已取消' if removed else '本来未订阅'}）")
         if removed:
+            await self._save_subscriptions_to_config()
             yield self._md(event, "**已取消订阅**")
         else:
             yield self._md(event, "**未订阅**\n\n这个会话本来就没有订阅。")
@@ -268,6 +359,20 @@ class Main(Star):
         if hasattr(result, "use_markdown"):
             result.use_markdown(True)
         return result
+
+
+def _config_bool(value, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1", "yes", "on"}:
+            return True
+        if text in {"false", "0", "no", "off"}:
+            return False
+    return default
 
 
 def _subscription_target(event) -> str:

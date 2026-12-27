@@ -70,7 +70,7 @@ from dst.monitor import (  # noqa: E402
     tag_message,
 )
 from dst.targets import TargetError, parse_targets, select_targets  # noqa: E402
-from dst.store import PluginStore, canonical_umo  # noqa: E402
+from dst.store import PluginStore, Subscription, canonical_umo  # noqa: E402
 
 
 class Store:
@@ -290,6 +290,9 @@ class TargetTests(unittest.TestCase):
         self.assertIn("port", items)
         self.assertIn("options", items["region"])
         self.assertIn("options", items["platform"])
+        self.assertEqual(schema["subscriptions"]["type"], "template_list")
+        sub_items = schema["subscriptions"]["templates"]["subscription"]["items"]
+        self.assertEqual(set(sub_items), {"target", "status", "join"})
 
 
 class StoreTests(unittest.TestCase):
@@ -420,6 +423,38 @@ class SubscriptionStoreTests(unittest.IsolatedAsyncioTestCase):
                     }
                 ],
             )
+
+    async def test_replace_subscriptions_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PluginStore.__new__(PluginStore)
+            store._dir = Path(tmp)
+            store._subs_path = store._dir / "subscriptions.json"
+            store._lock = asyncio.Lock()
+            store.subscriptions = []
+            await store.replace_subscriptions(
+                [
+                    Subscription(
+                        "platform:GroupMessage:1", status=True, join=False
+                    ),
+                    Subscription(
+                        "platform:GroupMessage:2", status=False, join=True
+                    ),
+                ],
+                config_synced=True,
+            )
+            self.assertTrue(store.config_synced)
+            self.assertEqual(
+                [(s.target, s.status, s.join) for s in store.list_subscription_settings()],
+                [
+                    ("platform:GroupMessage:1", True, False),
+                    ("platform:GroupMessage:2", False, True),
+                ],
+            )
+            data = json.loads(
+                (Path(tmp) / "subscriptions.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(data["config_synced"])
+            self.assertEqual(len(data["sessions"]), 2)
 
 
 class CommandAliasTests(unittest.TestCase):
