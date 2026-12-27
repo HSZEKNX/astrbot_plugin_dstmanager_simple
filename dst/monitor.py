@@ -956,7 +956,13 @@ def _online_appearance(server: LobbyServer) -> str:
         f"（{server.player_count}/{server.max_connections or '?'}）。"
     ]
     if server.addr and server.port:
-        lines.append(f'> c_connect("{server.addr}",{server.port})')
+        lines.extend(
+            [
+                "```lua",
+                f'c_connect("{server.addr}",{server.port})',
+                "```",
+            ]
+        )
     players = server.real_players
     if players:
         lines.append("")

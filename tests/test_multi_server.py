@@ -1050,13 +1050,18 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         text = _online_appearance(server)
         self.assertEqual(
             text,
-            '**[饥荒]** 「room」**已上线**（0/8）。\n> c_connect("1.2.3.4",18000)',
+            '**[饥荒]** 「room」**已上线**（0/8）。\n'
+            "```lua\n"
+            'c_connect("1.2.3.4",18000)\n'
+            "```",
         )
         self.assertEqual(
             tag_message(text, "room"),
             "**[饥荒·room]**\n"
             "· **已上线**（0/8）。\n"
-            '> c_connect("1.2.3.4",18000)',
+            "```lua\n"
+            'c_connect("1.2.3.4",18000)\n'
+            "```",
         )
 
     def test_multi_room_tag_removes_duplicate_room_name(self) -> None:
