@@ -955,6 +955,8 @@ def _online_appearance(server: LobbyServer) -> str:
         f"**[饥荒]** 「{md_escape(server.name)}」**已上线**"
         f"（{server.player_count}/{server.max_connections or '?'}）。"
     ]
+    if server.addr and server.port:
+        lines.append(f'> c_connect("{server.addr}",{server.port})')
     players = server.real_players
     if players:
         lines.append("")

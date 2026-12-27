@@ -1040,6 +1040,25 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1. Alice(威尔逊)-KU_alice", appearance)
         self.assertNotIn("| 序号 |", appearance)
 
+    def test_online_appearance_includes_direct_connect(self) -> None:
+        server = LobbyServer(
+            name="room",
+            addr="1.2.3.4",
+            port=18000,
+            max_connections=8,
+        )
+        text = _online_appearance(server)
+        self.assertEqual(
+            text,
+            '**[饥荒]** 「room」**已上线**（0/8）。\n> c_connect("1.2.3.4",18000)',
+        )
+        self.assertEqual(
+            tag_message(text, "room"),
+            "**[饥荒·room]**\n"
+            "· **已上线**（0/8）。\n"
+            '> c_connect("1.2.3.4",18000)',
+        )
+
     def test_multi_room_tag_removes_duplicate_room_name(self) -> None:
         offline = "**[饥荒]** 「room」**已下线**（可能关服、重启或未公开）。"
         self.assertEqual(
