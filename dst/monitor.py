@@ -1080,7 +1080,7 @@ def format_status(
 
     if server.addr and server.port:
         direct = f'c_connect("{server.addr}",{server.port})'
-        lines.extend(["", f"> {direct}"])
+        lines.extend(["", "```lua", direct, "```"])
     elif server.addr or server.port:
         endpoint = f"{server.addr or '?'}:{server.port or '?'}"
         lines.extend(["", f"大厅公布地址：`{_md_cell(endpoint)}`"])

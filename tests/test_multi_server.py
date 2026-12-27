@@ -1156,7 +1156,8 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("| 季节 | 冬天 |", text)
         self.assertIn("| 进度 | 第 28 天，本季剩余 8 天 |", text)
         self.assertIn("**人员**\n\n无", text)
-        self.assertIn('> c_connect("1.2.3.4",18000)', text)
+        self.assertIn('```lua\nc_connect("1.2.3.4",18000)\n```', text)
+        self.assertNotIn('> c_connect("1.2.3.4",18000)', text)
         self.assertNotIn("大厅公布地址", text)
 
         titled = format_status(server, title="room（1.2.3.4:18000）")
