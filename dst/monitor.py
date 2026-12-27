@@ -103,10 +103,11 @@ async def load_server_details(
 
 
 class ServerMonitor:
-    def __init__(self, store: PluginStore) -> None:
+    def __init__(self, store: PluginStore, *, ready: bool = False) -> None:
         self.store = store
         self.snapshot = Snapshot()
-        self._ready = False
+        # ready=False 时首轮只建立基线，丢弃本轮推送；启动首轮用它避免重启刷屏。
+        self._ready = ready
         self.last_error = ""
         self.last_server: LobbyServer | None = None
         self.last_token_warning = ""
@@ -127,6 +128,8 @@ class ServerMonitor:
     def _after_poll(self, messages: list[str]) -> list[str]:
         if not self._ready:
             self._ready = True
+            if messages:
+                logger.debug(f"首轮建立基线，跳过 {len(messages)} 条推送")
             return []
         return messages
 
@@ -202,11 +205,18 @@ class ServerMonitor:
 
         if just_online:
             if notify_online:
-                logger.info(
-                    f"房间已上线：「{server.name}」"
-                    f"（{server.addr}:{server.port}，"
-                    f"{server.player_count}/{server.max_connections or '?'}）"
-                )
+                if self._ready:
+                    logger.info(
+                        f"房间已上线：「{server.name}」"
+                        f"（{server.addr}:{server.port}，"
+                        f"{server.player_count}/{server.max_connections or '?'}）"
+                    )
+                else:
+                    logger.info(
+                        f"首次发现房间，建立基线（不推送上线）：「{server.name}」"
+                        f"（{server.addr}:{server.port}，"
+                        f"{server.player_count}/{server.max_connections or '?'}）"
+                    )
                 messages.append(_online_appearance(server))
             self.last_server = server
             self.snapshot = Snapshot(
@@ -460,6 +470,8 @@ class MonitorCoordinator:
         self.monitors: dict[str, ServerMonitor] = {}
         self.labels: dict[str, str] = {}
         self.rule_rooms: dict[RuleKey, set[str]] = {}
+        # 启动后第一次成功查询之前，新建的房间监测器只静默建立基线。
+        self._bootstrapped = False
 
     async def _discover(
         self,
@@ -678,7 +690,7 @@ class MonitorCoordinator:
         async def update_room(room: ResolvedRoom) -> tuple[list[str], str]:
             monitor = self.monitors.get(room.key)
             if monitor is None:
-                monitor = ServerMonitor(self.store)
+                monitor = ServerMonitor(self.store, ready=self._bootstrapped)
                 self.monitors[room.key] = monitor
                 logger.info(
                     f"开始监测房间：{room.label}"
@@ -714,6 +726,9 @@ class MonitorCoordinator:
             f"轮询完成：匹配房间 {len(rooms)} 个，失败规则 {len(failed)} 条，"
             f"生成推送 {len(messages)} 条，耗时 {elapsed:.0f}ms"
         )
+        if len(failed) < len(targets):
+            # 启动首轮只要不是全部规则失败，就算完成基线；之后新上线的房间要推送。
+            self._bootstrapped = True
         return messages
 
 
@@ -733,15 +748,16 @@ def tag_message(text: str, label: str) -> str:
             rest = rest[quoted.end() :].lstrip()
             return f"{prefix}\n· {rest}" if rest else prefix
 
-    roster_push = _format_roster_push(rest)
+    roster_push = _format_roster_push(text)
     if roster_push is not None:
         return f"{prefix}\n{roster_push}"
     return tagged
 
 
 def _format_roster_push(text: str) -> str | None:
-    """把多房间玩家进出消息整理为引用行和 · 名单。"""
-    lines = text.strip().splitlines()
+    """把多房间玩家进出消息整理为逐行引用和 · 名单。"""
+    marker = "**[饥荒]**"
+    lines = [line.strip() for line in text.strip().splitlines()]
     if not lines:
         return None
     action_pattern = re.compile(
@@ -750,7 +766,10 @@ def _format_roster_push(text: str) -> str | None:
     actions: list[str] = []
     index = 0
     while index < len(lines):
-        match = action_pattern.match(lines[index].strip())
+        line = lines[index]
+        if line.startswith(marker):
+            line = line[len(marker) :].strip()
+        match = action_pattern.match(line)
         if not match:
             break
         actions.append(f"{match.group(1)} {match.group(2)}")
@@ -758,20 +777,19 @@ def _format_roster_push(text: str) -> str | None:
     if not actions:
         return None
 
-    while index < len(lines) and not lines[index].strip():
+    while index < len(lines) and not lines[index]:
         index += 1
-    if index >= len(lines) or not lines[index].strip().startswith("当前在线"):
+    if index >= len(lines) or not lines[index].startswith("当前在线"):
         return None
-    digest = lines[index].strip()
     index += 1
 
     roster: list[str] = []
     for line in lines[index:]:
-        item = re.sub(r"^\d+\.\s*", "", line.strip())
+        item = re.sub(r"^\d+\.\s*", "", line)
         if item:
             roster.append(item)
 
-    output = [f"> **{'；'.join(actions)}，{digest}**"]
+    output = [f"> {action}" for action in actions]
     output.extend(f"· {player}" for player in roster)
     return "\n".join(output)
 

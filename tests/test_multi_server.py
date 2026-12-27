@@ -624,9 +624,10 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("**[饥荒·测试服一档 246810]**", messages[0])
         self.assertIn(
-            "\n> **Alice(威尔逊)-KU_alice 进入服务器，当前在线 1/6**",
+            "\n> Alice(威尔逊)-KU_alice 进入服务器",
             messages[0],
         )
+        self.assertNotIn("当前在线 1/6**", messages[0])
         self.assertIn("\n· Alice(威尔逊)-KU_alice", messages[0])
         self.assertIn("Alice", messages[0])
         self.assertEqual(
@@ -963,6 +964,49 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(coordinator.monitors), {key})
         self.assertEqual(coordinator.monitors[key].last_server.row_id, "new-row")
 
+    async def test_room_appearing_after_startup_pushes_online(self) -> None:
+        row_a = _server("r1", "A", "1.1.1.1", 18001)
+        row_b = _server("r2", "B", "1.1.1.1", 18002)
+        client = FakeClient([row_a])
+        config = dict(
+            BASE_CONFIG,
+            servers=[
+                {"ip": "1.1.1.1", "port": 18001},
+                {"ip": "1.1.1.1", "port": 18002},
+            ],
+        )
+        coordinator = MonitorCoordinator(Store())
+        # 启动首轮：A 已在线，静默建立基线；B 尚未上线。
+        self.assertEqual(await coordinator.poll(config, client), [])
+        self.assertEqual(len(coordinator.monitors), 1)
+
+        # B 在启动之后才上线，应推送上线通知。
+        client.rows = [row_a, row_b]
+        messages = await coordinator.poll(config, client)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("饥荒·B", messages[0])
+        self.assertIn("已上线", messages[0])
+        self.assertEqual(len(coordinator.monitors), 2)
+
+    async def test_startup_all_rules_failed_keeps_baseline_for_first_success(
+        self,
+    ) -> None:
+        rows = [_server("r1", "A", "1.1.1.1", 18001)]
+        client = FakeClient(rows)
+        config = dict(
+            BASE_CONFIG,
+            servers=[{"ip": "1.1.1.1", "port": 18001}],
+        )
+        client.fail_endpoints.add(("1.1.1.1", 18001))
+        coordinator = MonitorCoordinator(Store())
+        self.assertEqual(await coordinator.poll(config, client), [])
+        self.assertEqual(coordinator.monitors, {})
+
+        # 启动首轮全部失败，第一次成功查询仍应作为静默基线。
+        client.fail_endpoints.clear()
+        self.assertEqual(await coordinator.poll(config, client), [])
+        self.assertEqual(len(coordinator.monitors), 1)
+
     async def test_invalid_config_is_reported_without_crashing(self) -> None:
         client = FakeClient([_server("r1", "A")])
         coordinator = MonitorCoordinator(Store())
@@ -1018,7 +1062,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(join, "room"),
             "**[饥荒·room]**\n"
-            "> **Alice(威尔逊)-KU_alice 进入服务器，当前在线 2/6**\n"
+            "> Alice(威尔逊)-KU_alice 进入服务器\n"
             "· Alice(威尔逊)-KU_alice\n"
             "· Bob(WX-78)",
         )
@@ -1031,8 +1075,26 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(leave, "room"),
             "**[饥荒·room]**\n"
-            "> **Bob(WX-78) 离开服务器，当前在线 1/6**\n"
+            "> Bob(WX-78) 离开服务器\n"
             "· Alice(威尔逊)-KU_alice",
+        )
+
+    def test_multi_room_multiple_actions_use_separate_quote_lines(self) -> None:
+        text = (
+            "**[饥荒]** Xue(薇洛) **进入服务器**\n"
+            "**[饥荒]** Aymilan(沃利) **离开服务器**\n"
+            "当前在线 7/8\n\n"
+            "1. 翻斗牛爷爷(沃尔夫冈)\n"
+            "2. Xue(薇洛)"
+        )
+        label = "萌新乐园四档欢迎来玩-原版！！群：566155366"
+        self.assertEqual(
+            tag_message(text, label),
+            f"**[饥荒·{label}]**\n"
+            "> Xue(薇洛) 进入服务器\n"
+            "> Aymilan(沃利) 离开服务器\n"
+            "· 翻斗牛爷爷(沃尔夫冈)\n"
+            "· Xue(薇洛)",
         )
 
     def test_push_action_lines_are_compact(self) -> None:
