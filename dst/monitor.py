@@ -761,7 +761,7 @@ def _format_roster_push(text: str) -> str | None:
     if not lines:
         return None
     action_pattern = re.compile(
-        r"^(.+?)\s+\*\*(进入服务器|离开服务器|进入后离开)\*\*$"
+        r"^(.+?)\s+\*\*([+-]?(?:进入服务器|离开服务器)|进入后离开)\*\*$"
     )
     actions: list[str] = []
     index = 0
@@ -975,7 +975,7 @@ def _join_leave_line(
     joined: bool,
     prefab_fallback: str = "",
 ) -> str:
-    action = "进入服务器" if joined else "离开服务器"
+    action = "+进入服务器" if joined else "-离开服务器"
     return f"**[饥荒]** {_player_identity(player, prefab_fallback)} **{action}**"
 
 
