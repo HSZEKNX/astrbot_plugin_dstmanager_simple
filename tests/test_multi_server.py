@@ -1149,20 +1149,17 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
             days_left_in_season=8,
         )
         text = format_status(server)
-        self.assertIn("### room", text)
-        self.assertIn("| 项目 | 内容 |", text)
-        self.assertIn("| 人数 | 0/6 |", text)
-        self.assertIn("| 模式 | 生存 |", text)
-        self.assertIn("| 季节 | 冬天 |", text)
-        self.assertIn("| 进度 | 第 28 天，本季剩余 8 天 |", text)
-        self.assertIn("**人员**\n\n无", text)
+        self.assertTrue(text.startswith("###### room\n"))
+        self.assertIn("> **[生存-冬天(第 28 天，本季剩 8 天)]**", text)
+        self.assertIn("> **在线玩家( 0/6 )**", text)
+        self.assertIn("> - 无", text)
         self.assertIn('```lua\nc_connect("1.2.3.4",18000)\n```', text)
-        self.assertNotIn('> c_connect("1.2.3.4",18000)', text)
+        self.assertNotIn("| 项目 | 内容 |", text)
         self.assertNotIn("大厅公布地址", text)
 
         titled = format_status(server, title="room（1.2.3.4:18000）")
-        self.assertTrue(titled.startswith("### room（1.2.3.4:18000）"))
-        self.assertNotIn("### room\n", titled)
+        self.assertTrue(titled.startswith("###### room（1.2.3.4:18000）"))
+        self.assertNotIn("###### room\n", titled)
 
     def test_status_lists_players_as_unordered_items(self) -> None:
         server = LobbyServer(
@@ -1175,10 +1172,8 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         text = format_status(server)
-        self.assertIn("| 人数 | 2/6 |", text)
-        self.assertIn("- 小白玩家-KU_xxxx", text)
-        self.assertIn("- 无网号", text)
-        self.assertNotIn("- 无网号-", text)
+        self.assertIn("> **在线玩家( 2/6 )**", text)
+        self.assertIn("> - 小白玩家、无网号", text)
         self.assertNotIn("| 序号 | 昵称 | 角色 | KU_ |", text)
 
     def test_status_does_not_list_mods(self) -> None:

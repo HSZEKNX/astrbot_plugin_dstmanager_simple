@@ -1036,26 +1036,14 @@ def format_status(
     if not server:
         return f"**饥荒状态**\n\n{md_escape(error or '还没有查到服务器。')}"
 
-    progress = _day_suffix(server).strip("（）") or "-"
     shown_mode, shown_intent = status_mode_intent(server.mode, server.intent)
-    rows = [
-        ["人数", f"{server.player_count}/{server.max_connections or '?'}"],
-        ["模式", _md_cell(shown_mode)],
-    ]
+    head = md_escape(shown_mode)
     if shown_intent and shown_intent != "未知":
-        rows.append(["倾向", _md_cell(shown_intent)])
-    rows.extend(
-        [
-            ["季节", _md_cell(season_name(server.season))],
-            ["进度", _md_cell(progress)],
-        ]
-    )
-
-    lines = [
-        f"### {md_escape(title if title is not None else server.name)}",
-        "",
-        _md_table(["项目", "内容"], rows),
-    ]
+        head += f"-{md_escape(shown_intent)}"
+    head += f"-{md_escape(season_name(server.season))}"
+    progress = _status_progress(server)
+    if progress:
+        head += f"({md_escape(progress)})"
     flags: list[str] = []
     if server.paused:
         flags.append("已暂停")
@@ -1064,26 +1052,28 @@ def format_status(
     if server.pvp:
         flags.append("PvP")
     if flags:
-        lines.extend(["", " · ".join(flags)])
+        head += " · " + md_escape(" · ".join(flags))
 
-    lines.extend(["", "**人员**", ""])
+    lines = [
+        f"###### {md_escape(title if title is not None else server.name)}",
+        f"> **[{head}]**",
+        f"> **在线玩家( {server.player_count}/{server.max_connections or '?'} )**",
+    ]
     players = server.real_players
     if players:
-        for player in players:
-            name = md_escape(player.name or "未知玩家")
-            ku = player.display_id()
-            lines.append(f"- {name}-{ku}" if ku != "-" else f"- {name}")
+        names = "、".join(md_escape(player.name or "未知玩家") for player in players)
+        lines.append(f"> - {names}")
     elif server.player_count > 0:
-        lines.append("名单暂不可用")
+        lines.append("> - 名单暂不可用")
     else:
-        lines.append("无")
+        lines.append("> - 无")
 
     if server.addr and server.port:
         direct = f'c_connect("{server.addr}",{server.port})'
-        lines.extend(["", "```lua", direct, "```"])
+        lines.extend(["```lua", direct, "```"])
     elif server.addr or server.port:
         endpoint = f"{server.addr or '?'}:{server.port or '?'}"
-        lines.extend(["", f"大厅公布地址：`{_md_cell(endpoint)}`"])
+        lines.append(f"> 大厅公布地址：`{_md_cell(endpoint)}`")
     if token_warning:
         lines.extend(["", md_escape(token_warning)])
     if error:
@@ -1091,12 +1081,10 @@ def format_status(
     return "\n".join(lines)
 
 
-def _day_suffix(server: LobbyServer) -> str:
+def _status_progress(server: LobbyServer) -> str:
     parts: list[str] = []
     if server.day is not None:
         parts.append(f"第 {server.day} 天")
     if server.days_left_in_season is not None:
-        parts.append(f"本季剩余 {server.days_left_in_season} 天")
-    if not parts:
-        return ""
-    return "（" + "，".join(parts) + "）"
+        parts.append(f"本季剩 {server.days_left_in_season} 天")
+    return "，".join(parts)
