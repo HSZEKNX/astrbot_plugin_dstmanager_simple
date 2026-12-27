@@ -1161,6 +1161,10 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(titled.startswith("###### room（1.2.3.4:18000）"))
         self.assertNotIn("###### room\n", titled)
 
+        numbered = format_status(server, title="room（1.2.3.4:18000）", index=2)
+        self.assertTrue(numbered.startswith("[2] room（1.2.3.4:18000）\n"))
+        self.assertNotIn("######", numbered)
+
     def test_status_lists_players_as_unordered_items(self) -> None:
         server = LobbyServer(
             name="room",

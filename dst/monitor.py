@@ -985,6 +985,7 @@ def format_status(
     error: str = "",
     token_warning: str = "",
     title: str | None = None,
+    index: int | None = None,
 ) -> str:
     if error and not server:
         return f"**查询失败**\n\n{md_escape(error)}"
@@ -1009,8 +1010,11 @@ def format_status(
     if flags:
         head += " · " + md_escape(" · ".join(flags))
 
+    heading = md_escape(title if title is not None else server.name)
+    if index is not None:
+        heading = f"[{index}] {heading}"
     lines = [
-        f"###### {md_escape(title if title is not None else server.name)}",
+        heading if index is not None else f"###### {heading}",
         f"> **[{head}]**",
         f"> **在线玩家( {server.player_count}/{server.max_connections or '?'} )**",
     ]

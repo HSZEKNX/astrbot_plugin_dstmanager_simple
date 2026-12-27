@@ -176,12 +176,15 @@ class Main(Star):
             yield self._md(event, f"**无法查询**\n\n{md_escape(error)}")
             return
         sections = []
+        multi = len(rooms) > 1
+        room_index = {view.key: i for i, view in enumerate(rooms, 1)}
         for view in selected:
             sections.append(
                 format_status(
                     view.server,
                     token_warning=view.token_warning,
-                    title=view.label if len(rooms) > 1 else None,
+                    title=view.label if multi else None,
+                    index=room_index.get(view.key) if multi else None,
                 )
             )
         yield self._md(event, "\n\n---\n\n".join(sections))
