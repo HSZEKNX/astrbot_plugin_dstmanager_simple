@@ -1030,6 +1030,7 @@ def format_status(
 
     enabled_mods = [mod for mod in server.mods_info if mod.enabled]
     if enabled_mods:
+        lines.append(">")
         lines.append(f"> **模组( {len(enabled_mods)} )**")
         mod_names = "、".join(
             md_escape(mod.name or mod.workshop_id or "未知模组")

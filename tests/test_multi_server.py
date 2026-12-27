@@ -1266,7 +1266,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         text = format_status(server)
-        self.assertIn("> **模组( 2 )**", text)
+        self.assertIn(">\n> **模组( 2 )**", text)
         self.assertIn("> - Show Me (中文)、永恒新界-核心", text)
         self.assertNotIn("布酱冰箱", text)
 
