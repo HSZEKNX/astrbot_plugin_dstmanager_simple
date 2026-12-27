@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,36 @@ from .log import logger
 PLUGIN_NAME = "astrbot_plugin_dst"
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _KU_LINE = re.compile(rf"^({KU_ID})\s*=\s*(.+?)\s*$")
+
+
+@dataclass(frozen=True)
+class Subscription:
+    """一个会话的订阅设置：status=房间上下线，join=玩家进出。"""
+
+    target: str
+    status: bool = True
+    join: bool = True
+
+    def wants(self, kind: str) -> bool:
+        if kind == "status":
+            return self.status
+        if kind == "join":
+            return self.join
+        return True
+
+
+def _to_bool(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1", "yes", "on"}:
+            return True
+        if text in {"false", "0", "no", "off"}:
+            return False
+    return default
 
 
 def canonical_umo(umo: str) -> str:
@@ -47,14 +78,35 @@ class PluginStore:
         self._dir = _data_dir()
         self._subs_path = self._dir / "subscriptions.json"
         self._lock = asyncio.Lock()
-        raw_subs = self._load_json(self._subs_path, {"sessions": []})
-        sessions = raw_subs.get("sessions", []) if isinstance(raw_subs, dict) else []
-        self.subscriptions: list[str] = [
-            str(item) for item in sessions if isinstance(item, str) and item
-        ]
-        self._migrate_subscriptions()
+        self.subscriptions: list[Subscription] = []
+        self._load_subscriptions()
         self.ku_by_name: dict[str, str] = {}
         self._load_ku_maps()
+
+    def _load_subscriptions(self) -> None:
+        raw_subs = self._load_json(self._subs_path, {"sessions": []})
+        sessions = raw_subs.get("sessions", []) if isinstance(raw_subs, dict) else []
+        legacy = False
+        loaded: list[Subscription] = []
+        for item in sessions:
+            if isinstance(item, str) and item:
+                legacy = True
+                loaded.append(Subscription(canonical_umo(item)))
+            elif isinstance(item, dict):
+                target = str(
+                    item.get("target") or item.get("umo") or item.get("session") or ""
+                ).strip()
+                if not target:
+                    continue
+                loaded.append(
+                    Subscription(
+                        target=canonical_umo(target),
+                        status=_to_bool(item.get("status"), True),
+                        join=_to_bool(item.get("join"), True),
+                    )
+                )
+        self.subscriptions = loaded
+        self._migrate_subscriptions(force_write=legacy)
 
     def _load_json(self, path: Path, default: Any) -> Any:
         if not path.exists():
@@ -194,85 +246,126 @@ class PluginStore:
             self._write_player_txt()
         return old
 
-    def _migrate_subscriptions(self) -> None:
-        folded: list[str] = []
-        seen: set[str] = set()
-        changed = False
-        for item in self.subscriptions:
-            canon = canonical_umo(item)
-            if canon != item:
+    def _serialize_subscriptions(self) -> list[dict[str, Any]]:
+        return [
+            {"target": sub.target, "status": sub.status, "join": sub.join}
+            for sub in self.subscriptions
+        ]
+
+    def _migrate_subscriptions(self, force_write: bool = False) -> None:
+        folded: list[Subscription] = []
+        index: dict[str, Subscription] = {}
+        changed = force_write
+        for sub in self.subscriptions:
+            canon = canonical_umo(sub.target)
+            if canon != sub.target:
                 changed = True
-            if not canon or canon in seen:
+            if not canon:
                 changed = True
                 continue
-            seen.add(canon)
-            folded.append(canon)
+            if canon in index:
+                changed = True
+                old = index[canon]
+                merged = Subscription(
+                    canon,
+                    status=old.status or sub.status,
+                    join=old.join or sub.join,
+                )
+                index[canon] = merged
+                folded[folded.index(old)] = merged
+                continue
+            item = Subscription(canon, status=sub.status, join=sub.join)
+            index[canon] = item
+            folded.append(item)
+        self.subscriptions = folded
         if not changed:
             return
-        self.subscriptions = folded
         try:
             self._subs_path.write_text(
-                json.dumps({"sessions": folded}, ensure_ascii=False, indent=2),
+                json.dumps(
+                    {"sessions": self._serialize_subscriptions()},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
         except OSError as exc:
             logger.warning(f"整理订阅会话失败：{exc}")
 
-    def list_subscriptions(self) -> list[str]:
+    def list_subscription_settings(self) -> list[Subscription]:
         seen: set[str] = set()
-        result: list[str] = []
-        for item in self.subscriptions:
-            canon = canonical_umo(item)
+        result: list[Subscription] = []
+        for sub in self.subscriptions:
+            canon = canonical_umo(sub.target)
             if not canon or canon in seen:
                 continue
             seen.add(canon)
-            result.append(canon)
+            result.append(Subscription(canon, status=sub.status, join=sub.join))
         return result
 
-    async def bind_subscription(self, target: str, obsolete: str = "") -> str:
-        """把推送绑到当前群或私聊。返回 added、rebound、already。"""
+    def list_subscriptions(self) -> list[str]:
+        return [sub.target for sub in self.list_subscription_settings()]
+
+    async def bind_subscription(
+        self,
+        target: str,
+        obsolete: str = "",
+        *,
+        status: bool = True,
+        join: bool = True,
+    ) -> str:
+        """把推送绑到当前群或私聊。返回 added、rebound、updated、already。"""
         target = canonical_umo(target)
         obsolete = (obsolete or "").strip()
+        obsolete_canon = canonical_umo(obsolete) if obsolete else ""
         if not target:
             return "already"
         async with self._lock:
+            before = [
+                (canonical_umo(sub.target), sub.status, sub.join)
+                for sub in self.subscriptions
+            ]
+            before_keys = {item[0] for item in before}
             had_stale = any(
-                item != target
-                and canonical_umo(item) != target
-                and (
-                    item == obsolete
-                    or (
-                        obsolete
-                        and canonical_umo(item) == canonical_umo(obsolete)
-                    )
-                )
-                for item in self.subscriptions
+                canon != target
+                and obsolete
+                and (canon == obsolete_canon or sub.target == obsolete)
+                for (canon, _, _), sub in zip(before, self.subscriptions)
             )
-            before = list(self.subscriptions)
-            before_keys = {canonical_umo(item) for item in before}
-            folded: list[str] = []
+            previous: Subscription | None = None
+            folded: list[Subscription] = []
             seen: set[str] = set()
-            for item in before:
-                canon = canonical_umo(item)
-                drop = canon == target or item == target
+            for sub in self.subscriptions:
+                canon = canonical_umo(sub.target)
+                if canon == target or sub.target == target:
+                    if previous is None:
+                        previous = sub
+                        folded.append(Subscription(target, status=status, join=join))
+                    continue
                 if obsolete and (
-                    item == obsolete or canon == canonical_umo(obsolete)
+                    sub.target == obsolete or canon == obsolete_canon
                 ):
-                    drop = True
-                if drop or not canon or canon in seen:
+                    continue
+                if not canon or canon in seen:
                     continue
                 seen.add(canon)
-                folded.append(canon)
-            if target not in seen:
-                folded.append(target)
-            if folded != before:
-                self.subscriptions = folded
+                folded.append(Subscription(canon, status=sub.status, join=sub.join))
+            if previous is None:
+                folded.append(Subscription(target, status=status, join=join))
+            after_keys = {sub.target for sub in folded}
+            changed = [
+                (sub.target, sub.status, sub.join) for sub in folded
+            ] != before
+            self.subscriptions = folded
+            if changed:
                 await self._write_json(
-                    self._subs_path, {"sessions": self.subscriptions}
+                    self._subs_path,
+                    {"sessions": self._serialize_subscriptions()},
                 )
-            after_keys = set(folded)
-            if target not in before_keys:
+            if previous is None:
                 return "rebound" if had_stale or (before_keys - after_keys) else "added"
+            if (previous.status, previous.join) != (status, join):
+                return "updated"
             if had_stale or before_keys != after_keys:
                 return "rebound"
             return "already"
@@ -285,14 +378,15 @@ class PluginStore:
             return False
         async with self._lock:
             kept = [
-                item
-                for item in self.subscriptions
-                if item not in keys and canonical_umo(item) not in keys
+                sub
+                for sub in self.subscriptions
+                if sub.target not in keys and canonical_umo(sub.target) not in keys
             ]
             if len(kept) == len(self.subscriptions):
                 return False
             self.subscriptions = kept
             await self._write_json(
-                self._subs_path, {"sessions": self.subscriptions}
+                self._subs_path,
+                {"sessions": self._serialize_subscriptions()},
             )
             return True

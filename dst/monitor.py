@@ -25,6 +25,17 @@ RULE_MATCH_CONCURRENCY = 8
 ROOM_DETAIL_CONCURRENCY = 8
 
 
+class PushMessage(str):
+    """带分类的推送文本：status=房间上下线/人数，join=玩家进出。"""
+
+    kind: str = "status"
+
+    def __new__(cls, text: str, kind: str = "status") -> "PushMessage":
+        obj = super().__new__(cls, text)
+        obj.kind = kind
+        return obj
+
+
 @dataclass
 class PendingJoin:
     """已出现在大厅、但还没读到角色的玩家。"""
@@ -114,7 +125,7 @@ class ServerMonitor:
 
     async def update(
         self, server: LobbyServer, config: dict[str, Any], token_warning: str = ""
-    ) -> list[str]:
+    ) -> list[PushMessage]:
         self.last_token_warning = token_warning
         self.last_error = ""
         _, _, messages = self._mark_found(
@@ -122,10 +133,10 @@ class ServerMonitor:
         )
         return self._after_poll(messages)
 
-    async def poll_missing(self, config: dict[str, Any]) -> list[str]:
+    async def poll_missing(self, config: dict[str, Any]) -> list[PushMessage]:
         return self._after_poll(self._mark_missing(config))
 
-    def _after_poll(self, messages: list[str]) -> list[str]:
+    def _after_poll(self, messages: list[PushMessage]) -> list[PushMessage]:
         if not self._ready:
             self._ready = True
             if messages:
@@ -133,7 +144,7 @@ class ServerMonitor:
             return []
         return messages
 
-    def _mark_missing(self, config: dict[str, Any]) -> list[str]:
+    def _mark_missing(self, config: dict[str, Any]) -> list[PushMessage]:
         threshold = max(1, int(config.get("offline_threshold") or 3))
         self.snapshot.missing_streak += 1
         if self.snapshot.missing_streak < threshold:
@@ -155,7 +166,10 @@ class ServerMonitor:
                 f"房间连续 {threshold} 次未在大厅找到，判定下线：「{title}」"
             )
             return [
-                f"**[饥荒]** 「{md_escape(title)}」**已下线**（可能关服、重启或未公开）。"
+                PushMessage(
+                    f"**[饥荒]** 「{md_escape(title)}」**已下线**（可能关服、重启或未公开）。",
+                    "status",
+                )
             ]
         return []
 
@@ -165,8 +179,8 @@ class ServerMonitor:
         server: LobbyServer,
         *,
         roster_ok: bool = True,
-    ) -> tuple[list[LobbyPlayer], list[LobbyPlayer], list[str]]:
-        messages: list[str] = []
+    ) -> tuple[list[LobbyPlayer], list[LobbyPlayer], list[PushMessage]]:
+        messages: list[PushMessage] = []
         prev = self.snapshot
         just_online = not prev.found
         collapsed = _collapse_roster(server.players)
@@ -181,14 +195,17 @@ class ServerMonitor:
 
         if not roster_ok:
             if just_online and notify_online:
-                messages.append(_online_appearance(server))
+                messages.append(PushMessage(_online_appearance(server), "status"))
             elif not just_online and notify_join and prev.connected != server.player_count:
                 hint = ""
                 if self.last_token_warning:
                     hint = "；仅人数"
                 messages.append(
-                    f"**[饥荒]** 在线人数 **{prev.connected} → {server.player_count}**"
-                    f"（{server.player_count}/{server.max_connections or '?'}{hint}）"
+                    PushMessage(
+                        f"**[饥荒]** 在线人数 **{prev.connected} → {server.player_count}**"
+                        f"（{server.player_count}/{server.max_connections or '?'}{hint}）",
+                        "status",
+                    )
                 )
             self.last_server = server
             self.snapshot = Snapshot(
@@ -217,7 +234,7 @@ class ServerMonitor:
                         f"（{server.addr}:{server.port}，"
                         f"{server.player_count}/{server.max_connections or '?'}）"
                     )
-                messages.append(_online_appearance(server))
+                messages.append(PushMessage(_online_appearance(server), "status"))
             self.last_server = server
             self.snapshot = Snapshot(
                 found=True,
@@ -304,7 +321,7 @@ class ServerMonitor:
                 for name, old, new in swaps
             )
             if lines:
-                messages.append("\n".join(lines))
+                messages.append(PushMessage("\n".join(lines), "join"))
 
             if joined or left or brief:
                 chunk: list[str] = []
@@ -316,7 +333,7 @@ class ServerMonitor:
                     chunk.append(_brief_visit_line(server, player))
                 if chunk:
                     chunk.extend(_online_digest(server))
-                    messages.append("\n".join(chunk))
+                    messages.append(PushMessage("\n".join(chunk), "join"))
             elif not incoming and not next_players and not next_pending:
                 old_count = prev.connected
                 new_count = server.player_count
@@ -325,8 +342,11 @@ class ServerMonitor:
                     if self.last_token_warning:
                         hint = "；仅人数"
                     messages.append(
-                        f"**[饥荒]** 在线人数 **{old_count} → {new_count}**"
-                        f"（{new_count}/{server.max_connections or '?'}{hint}）"
+                        PushMessage(
+                            f"**[饥荒]** 在线人数 **{old_count} → {new_count}**"
+                            f"（{new_count}/{server.max_connections or '?'}{hint}）",
+                            "status",
+                        )
                     )
 
         self.last_server = server
@@ -624,7 +644,7 @@ class MonitorCoordinator:
 
     async def poll(
         self, config: dict[str, Any], client: LobbyClient
-    ) -> list[str]:
+    ) -> list[PushMessage]:
         started = time.monotonic()
         try:
             targets = parse_targets(config)
@@ -660,7 +680,7 @@ class MonitorCoordinator:
 
         resolved = {room.key: room for room in rooms}
         many = len(set(owners) | set(resolved)) > 1
-        messages: list[str] = []
+        messages: list[PushMessage] = []
 
         for key in list(self.monitors):
             if key in resolved:
@@ -682,12 +702,12 @@ class MonitorCoordinator:
                 continue
             label = self.labels.get(key, key)
             if many:
-                texts = [tag_message(text, label) for text in texts]
+                texts = [_tag_push(text, label) for text in texts]
             messages.extend(texts)
 
         semaphore = asyncio.Semaphore(ROOM_DETAIL_CONCURRENCY)
 
-        async def update_room(room: ResolvedRoom) -> tuple[list[str], str]:
+        async def update_room(room: ResolvedRoom) -> tuple[list[PushMessage], str]:
             monitor = self.monitors.get(room.key)
             if monitor is None:
                 monitor = ServerMonitor(self.store, ready=self._bootstrapped)
@@ -719,7 +739,7 @@ class MonitorCoordinator:
             if error:
                 continue
             if many:
-                texts = [tag_message(text, room.label) for text in texts]
+                texts = [_tag_push(text, room.label) for text in texts]
             messages.extend(texts)
         elapsed = (time.monotonic() - started) * 1000
         logger.info(
@@ -730,6 +750,12 @@ class MonitorCoordinator:
             # 启动首轮只要不是全部规则失败，就算完成基线；之后新上线的房间要推送。
             self._bootstrapped = True
         return messages
+
+
+def _tag_push(text: PushMessage, label: str) -> PushMessage:
+    return PushMessage(
+        tag_message(str(text), label), getattr(text, "kind", "status")
+    )
 
 
 def tag_message(text: str, label: str) -> str:

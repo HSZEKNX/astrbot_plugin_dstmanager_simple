@@ -326,6 +326,102 @@ class StoreTests(unittest.TestCase):
         )
 
 
+class SubscriptionStoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_subscription_modes_are_saved_per_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PluginStore.__new__(PluginStore)
+            store._dir = Path(tmp)
+            store._subs_path = store._dir / "subscriptions.json"
+            store._lock = asyncio.Lock()
+            store.subscriptions = []
+
+            self.assertEqual(
+                await store.bind_subscription(
+                    "platform:GroupMessage:1", status=True, join=False
+                ),
+                "added",
+            )
+            self.assertEqual(
+                await store.bind_subscription(
+                    "platform:GroupMessage:2", status=True, join=True
+                ),
+                "added",
+            )
+            self.assertEqual(
+                await store.bind_subscription(
+                    "platform:GroupMessage:3", status=False, join=True
+                ),
+                "added",
+            )
+            settings = {
+                sub.target: (sub.status, sub.join)
+                for sub in store.list_subscription_settings()
+            }
+            self.assertEqual(
+                settings,
+                {
+                    "platform:GroupMessage:1": (True, False),
+                    "platform:GroupMessage:2": (True, True),
+                    "platform:GroupMessage:3": (False, True),
+                },
+            )
+
+            self.assertEqual(
+                await store.bind_subscription(
+                    "platform:GroupMessage:1", status=False, join=True
+                ),
+                "updated",
+            )
+            self.assertEqual(
+                await store.bind_subscription(
+                    "platform:GroupMessage:1", status=False, join=True
+                ),
+                "already",
+            )
+            data = json.loads(
+                (Path(tmp) / "subscriptions.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(data["sessions"]), 3)
+            self.assertEqual(
+                data["sessions"][0],
+                {
+                    "target": "platform:GroupMessage:1",
+                    "status": False,
+                    "join": True,
+                },
+            )
+
+    async def test_old_subscription_list_migrates_to_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "subscriptions.json"
+            path.write_text(
+                json.dumps({"sessions": ["platform:GroupMessage:user_123"]}),
+                encoding="utf-8",
+            )
+            store = PluginStore.__new__(PluginStore)
+            store._dir = Path(tmp)
+            store._subs_path = path
+            store._lock = asyncio.Lock()
+            store.subscriptions = []
+            store._load_subscriptions()
+            settings = store.list_subscription_settings()
+            self.assertEqual(len(settings), 1)
+            self.assertEqual(settings[0].target, "platform:GroupMessage:123")
+            self.assertTrue(settings[0].status)
+            self.assertTrue(settings[0].join)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                data["sessions"],
+                [
+                    {
+                        "target": "platform:GroupMessage:123",
+                        "status": True,
+                        "join": True,
+                    }
+                ],
+            )
+
+
 class CommandAliasTests(unittest.TestCase):
     def test_english_command_aliases_are_registered(self) -> None:
         tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
@@ -875,6 +971,31 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(messages), 1)
         self.assertTrue(messages[0].startswith("**[饥荒]**"))
         self.assertNotIn("饥荒·", messages[0])
+
+    async def test_push_messages_carry_kind(self) -> None:
+        rows = [_server("r1", "A", "1.1.1.1", 18001, host="pds-g^KU_a^")]
+        client = FakeClient(rows)
+        config = dict(
+            BASE_CONFIG,
+            offline_threshold=1,
+            servers=[
+                {
+                    "ip": "1.1.1.1",
+                    "port": 18001,
+                    "token": "pds-g^KU_a^one",
+                }
+            ],
+        )
+        coordinator = MonitorCoordinator(Store())
+        await coordinator.poll(config, client)
+        client.players["r1"] = [_player("Alice", "KU_alice")]
+        join_messages = await coordinator.poll(config, client)
+        self.assertTrue(join_messages)
+        self.assertTrue(all(msg.kind == "join" for msg in join_messages))
+        client.rows = []
+        offline_messages = await coordinator.poll(config, client)
+        self.assertEqual(len(offline_messages), 1)
+        self.assertEqual(offline_messages[0].kind, "status")
 
     async def test_failed_rule_does_not_confirm_offline(self) -> None:
         rows = [

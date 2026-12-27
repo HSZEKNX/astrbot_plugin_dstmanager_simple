@@ -25,14 +25,22 @@ HELP_MARKDOWN = """**饥荒助手**
 | --- | --- | --- |
 | `/帮助`、`/dst_help` | 所有人 | 显示本说明 |
 | `/饥荒状态`、`/dst_status` | 所有人 | 房间状态、当前在线、连接地址和直连代码 |
-| `/饥荒订阅`、`/dst_subscribe` | 管理员 | 订阅当前群或私聊的进出推送 |
+| `/饥荒订阅`、`/dst_subscribe` | 管理员 | 订阅本会话推送（全部 / 房间状态 / 玩家进出） |
 | `/饥荒取消订阅`、`/dst_unsubscribe` | 管理员 | 取消当前会话推送 |
 
 多房间时，`/饥荒状态` 可追加序号、IP 或 `IP:端口`；不填则查看全部房间。
+订阅：`/饥荒订阅 全部`、`/饥荒订阅 房间状态`、`/饥荒订阅 玩家进出`，不带参数默认全部。
 """
 
 _QUERY_COMMAND_ALIASES = {
     "饥荒状态": ("饥荒状态", "dst_status"),
+}
+
+_SUBSCRIBE_MODES = {
+    "": ("all", "全部（房间状态 + 玩家进出）", True, True),
+    "全部": ("all", "全部（房间状态 + 玩家进出）", True, True),
+    "房间状态": ("status", "房间状态", True, False),
+    "玩家进出": ("join", "玩家进出", False, True),
 }
 
 
@@ -103,20 +111,28 @@ class Main(Star):
                 messages = await self.monitor.poll(
                     self.config, await self._ensure_client()
                 )
-                for text in messages:
-                    await self._broadcast(text)
+                for message in messages:
+                    await self._broadcast(
+                        message, getattr(message, "kind", "status")
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.exception(f"饥荒监测循环异常：{exc}")
             await asyncio.sleep(interval)
 
-    async def _broadcast(self, text: str):
-        sessions = self.store.list_subscriptions()
+    async def _broadcast(self, text: str, kind: str = "status"):
+        sessions = self.store.list_subscription_settings()
         if not sessions:
             logger.debug("有推送消息，但没有已订阅的会话，跳过发送")
             return
-        for umo in sessions:
+        for sub in sessions:
+            if not sub.wants(kind):
+                logger.debug(
+                    f"订阅会话不接收此类推送（{kind}）：{sub.target}"
+                )
+                continue
+            umo = sub.target
             try:
                 # 每个会话单独建一条链，避免适配器消费后影响后面的会话。
                 chain = MessageChain().message(text)
@@ -129,6 +145,14 @@ class Main(Star):
                     logger.debug(f"已推送消息到订阅会话：{umo}")
             except Exception as exc:
                 logger.warning(f"向订阅会话推送失败：{umo}：{exc}")
+
+    def _command_arg(self, event: AstrMessageEvent, first: str, names) -> str:
+        raw = (getattr(event, "message_str", "") or "").strip()
+        raw = raw.lstrip("/／").strip()
+        for prefix in names:
+            if raw.startswith(prefix):
+                return raw[len(prefix) :].strip() or (first or "").strip()
+        return (first or raw).strip()
 
     def _selector(self, event: AstrMessageEvent, first: str, command: str) -> str:
         raw = (getattr(event, "message_str", "") or "").strip()
@@ -191,22 +215,38 @@ class Main(Star):
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("饥荒订阅", alias={"dst_subscribe"})
-    async def cmd_subscribe(self, event: AstrMessageEvent):
-        """管理员：订阅本会话的进出推送"""
+    async def cmd_subscribe(self, event: AstrMessageEvent, mode: str = ""):
+        """管理员：订阅本会话推送（全部 / 房间状态 / 玩家进出）"""
+        arg = self._command_arg(event, mode, ("饥荒订阅", "dst_subscribe"))
+        choice = _SUBSCRIBE_MODES.get(arg)
+        if choice is None:
+            yield self._md(
+                event,
+                "**用法**\n\n`/饥荒订阅 全部`\n`/饥荒订阅 房间状态`\n"
+                "`/饥荒订阅 玩家进出`\n\n不带参数默认订阅全部。",
+            )
+            return
+        _, label, want_status, want_join = choice
         target = _subscription_target(event)
         status = await self.store.bind_subscription(
-            target, str(event.unified_msg_origin or "")
+            target,
+            str(event.unified_msg_origin or ""),
+            status=want_status,
+            join=want_join,
         )
-        logger.info(f"订阅请求：{target}（结果：{status}）")
+        logger.info(f"订阅请求：{target}（内容：{label}，结果：{status}）")
         if status == "added":
-            yield self._md(event, "**已订阅**\n\n进出变化会推到这个会话。")
+            yield self._md(event, f"**已订阅**\n\n订阅内容：{label}")
+        elif status == "updated":
+            yield self._md(event, f"**已更新订阅**\n\n订阅内容：{label}")
         elif status == "rebound":
             yield self._md(
                 event,
-                "**已重新绑定**\n\n这个会话之前记下的推送目标已经失效，进出现在会推到这里。",
+                f"**已重新绑定**\n\n这个会话之前记下的推送目标已经失效，"
+                f"现在改为推到这里。\n\n订阅内容：{label}",
             )
         else:
-            yield self._md(event, "**已订阅**\n\n这个会话已经订阅过了。")
+            yield self._md(event, f"**已订阅**\n\n订阅内容：{label}（未变化）")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("饥荒取消订阅", alias={"dst_unsubscribe"})
