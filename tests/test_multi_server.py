@@ -666,7 +666,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("**[饥荒·测试服一档 246810]**", messages[0])
         self.assertIn(
-            "\n> Alice(威尔逊)-KU_alice +进入服务器",
+            "\n> + Alice(威尔逊)-KU_alice 进入服务器",
             messages[0],
         )
         self.assertNotIn("当前在线 1/6**", messages[0])
@@ -1120,7 +1120,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         )
 
         join = (
-            "**[饥荒]** Alice(威尔逊)-KU_alice **+进入服务器**\n"
+            "**[饥荒]** + Alice(威尔逊)-KU_alice **进入服务器**\n"
             "当前在线 2/6\n\n"
             "1. Alice(威尔逊)-KU_alice\n"
             "2. Bob(WX-78)"
@@ -1128,27 +1128,27 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(join, "room"),
             "**[饥荒·room]**\n"
-            "> Alice(威尔逊)-KU_alice +进入服务器\n"
+            "> + Alice(威尔逊)-KU_alice 进入服务器\n"
             "· Alice(威尔逊)-KU_alice\n"
             "· Bob(WX-78)",
         )
 
         leave = (
-            "**[饥荒]** Bob(WX-78) **-离开服务器**\n"
+            "**[饥荒]** - Bob(WX-78) **离开服务器**\n"
             "当前在线 1/6\n\n"
             "1. Alice(威尔逊)-KU_alice"
         )
         self.assertEqual(
             tag_message(leave, "room"),
             "**[饥荒·room]**\n"
-            "> Bob(WX-78) -离开服务器\n"
+            "> - Bob(WX-78) 离开服务器\n"
             "· Alice(威尔逊)-KU_alice",
         )
 
     def test_multi_room_multiple_actions_use_separate_quote_lines(self) -> None:
         text = (
-            "**[饥荒]** Xue(薇洛) **+进入服务器**\n"
-            "**[饥荒]** Aymilan(沃利) **-离开服务器**\n"
+            "**[饥荒]** + Xue(薇洛) **进入服务器**\n"
+            "**[饥荒]** - Aymilan(沃利) **离开服务器**\n"
             "当前在线 7/8\n\n"
             "1. 翻斗牛爷爷(沃尔夫冈)\n"
             "2. Xue(薇洛)"
@@ -1157,8 +1157,8 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(text, label),
             f"**[饥荒·{label}]**\n"
-            "> Xue(薇洛) +进入服务器\n"
-            "> Aymilan(沃利) -离开服务器\n"
+            "> + Xue(薇洛) 进入服务器\n"
+            "> - Aymilan(沃利) 离开服务器\n"
             "· 翻斗牛爷爷(沃尔夫冈)\n"
             "· Xue(薇洛)",
         )
@@ -1168,11 +1168,11 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         player = LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice")
         self.assertEqual(
             _join_leave_line(server, player, joined=True),
-            "**[饥荒]** Alice(威尔逊)-KU_alice **+进入服务器**",
+            "**[饥荒]** + Alice(威尔逊)-KU_alice **进入服务器**",
         )
         self.assertEqual(
             _join_leave_line(server, player, joined=False),
-            "**[饥荒]** Alice(威尔逊)-KU_alice **-离开服务器**",
+            "**[饥荒]** - Alice(威尔逊)-KU_alice **离开服务器**",
         )
         self.assertEqual(
             _brief_visit_line(server, player),
