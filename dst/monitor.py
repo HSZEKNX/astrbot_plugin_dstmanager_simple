@@ -1011,10 +1011,11 @@ def format_status(
         head += " · " + md_escape(" · ".join(flags))
 
     heading = md_escape(title if title is not None else server.name)
-    if index is not None:
-        heading = f"[{index}] {heading}"
+    heading_line = (
+        f"{index}. **{heading}**" if index is not None else f"###### {heading}"
+    )
     lines = [
-        heading if index is not None else f"###### {heading}",
+        heading_line,
         f"> **[{head}]**",
         f"> **在线玩家( {server.player_count}/{server.max_connections or '?'} )**",
     ]
