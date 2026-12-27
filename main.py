@@ -138,13 +138,11 @@ class Main(Star):
                 await self.store.replace_subscriptions(
                     store_entries, config_synced=True
                 )
-                await self._save_subscriptions_to_config()
                 if store_entries:
                     logger.info(
                         f"已把 {len(store_entries)} 个已有订阅同步到 AstrBot 配置"
                     )
-            return
-        if self._subscription_snapshot(
+        elif self._subscription_snapshot(
             config_entries
         ) != self._subscription_snapshot(store_entries):
             await self.store.replace_subscriptions(
@@ -153,11 +151,17 @@ class Main(Star):
             logger.info(
                 f"已从 AstrBot 配置更新会话订阅：{len(config_entries)} 个"
             )
+        await self._save_subscriptions_to_config()
 
     async def _save_subscriptions_to_config(self) -> None:
         entries = self.store.list_subscription_settings()
         desired = [
-            {"target": sub.target, "status": sub.status, "join": sub.join}
+            {
+                "__template_key": "subscription",
+                "target": sub.target,
+                "status": sub.status,
+                "join": sub.join,
+            }
             for sub in entries
         ]
         if self.config.get("subscriptions") == desired:
