@@ -83,6 +83,14 @@ class LobbyPlayer:
 
 
 @dataclass
+class LobbyMod:
+    workshop_id: str = ""
+    name: str = ""
+    version: str = ""
+    enabled: bool = True
+
+
+@dataclass
 class LobbyServer:
     row_id: str = ""
     name: str = ""
@@ -105,6 +113,7 @@ class LobbyServer:
     days_left_in_season: int | None = None
     players: list[LobbyPlayer] = field(default_factory=list)
     roster_known: bool = False
+    mods_info: list[LobbyMod] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -459,7 +468,39 @@ def apply_details(server: LobbyServer, details: dict[str, Any]) -> LobbyServer:
         server.days_left_in_season = int(world["daysleftinseason"])
     if world.get("season"):
         server.season = str(world["season"])
+    if "mods_info" in details:
+        server.mods_info = parse_mods_info(details.get("mods_info"))
+        if server.mods_info:
+            server.mods = True
     return server
+
+
+def parse_mods_info(raw: Any) -> list[LobbyMod]:
+    """解析详情里的 mods_info：每 5 项一组 [workshop id, 名称, 版本, 版本, 是否启用]。"""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = _lua_to_obj(raw.strip())
+        except (json.JSONDecodeError, ValueError) as exc:
+            logger.warning(f"解析 mods_info 失败：{exc}")
+            return []
+    if not isinstance(raw, list):
+        return []
+    mods: list[LobbyMod] = []
+    for index in range(0, len(raw) - 4, 5):
+        workshop_id, name, version, _version2, enabled = raw[index : index + 5]
+        workshop_id_text = str(workshop_id or "").strip()
+        name_text = str(name or "").strip()
+        if not workshop_id_text and not name_text:
+            continue
+        mods.append(
+            LobbyMod(
+                workshop_id=workshop_id_text,
+                name=name_text,
+                version=str(version or _version2 or "").strip(),
+                enabled=_bool_field(enabled, True),
+            )
+        )
+    return mods
 
 
 def parse_players(raw: Any) -> list[LobbyPlayer]:

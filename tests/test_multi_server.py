@@ -52,9 +52,12 @@ _stub_missing_dependencies()
 from dst.lobby import (  # noqa: E402
     LobbyClient,
     LobbyError,
+    LobbyMod,
     LobbyPlayer,
     LobbyServer,
+    apply_details,
     match_servers,
+    parse_mods_info,
 )
 from dst.monitor import (  # noqa: E402
     MonitorCoordinator,
@@ -444,6 +447,45 @@ class LobbyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([len(rows) for rows, _ in results], [1, 1])
         self.assertEqual(client.misses, 1)
+
+    def test_parse_mods_info_groups_of_five(self) -> None:
+        mods = parse_mods_info(
+            [
+                "workshop-1",
+                "Show Me (中文)",
+                "1.0.0",
+                "1.0.0",
+                True,
+                "workshop-2",
+                "布酱冰箱",
+                "2.1.0",
+                "2.1.0",
+                False,
+                "tail",
+            ]
+        )
+        self.assertEqual(len(mods), 2)
+        self.assertEqual(mods[0].workshop_id, "workshop-1")
+        self.assertEqual(mods[0].name, "Show Me (中文)")
+        self.assertEqual(mods[0].version, "1.0.0")
+        self.assertTrue(mods[0].enabled)
+        self.assertFalse(mods[1].enabled)
+
+        server = LobbyServer()
+        apply_details(
+            server,
+            {
+                "mods_info": [
+                    "workshop-3",
+                    "永恒新界-核心",
+                    "0.9.60",
+                    "0.9.60",
+                    True,
+                ]
+            },
+        )
+        self.assertEqual([mod.name for mod in server.mods_info], ["永恒新界-核心"])
+        self.assertTrue(server.mods)
 
     async def test_primary_region_failure_is_not_treated_as_not_found(self) -> None:
         client = RegionListClient(
@@ -1198,6 +1240,35 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("medal", text)
         self.assertNotIn("棱镜", text)
         self.assertNotIn("有模组", text)
+
+    def test_status_lists_enabled_mods(self) -> None:
+        server = LobbyServer(
+            name="room",
+            addr="1.2.3.4",
+            port=18000,
+            max_connections=8,
+            mods_info=[
+                LobbyMod(
+                    workshop_id="workshop-1",
+                    name="Show Me (中文)",
+                    enabled=True,
+                ),
+                LobbyMod(
+                    workshop_id="workshop-2",
+                    name="布酱冰箱",
+                    enabled=False,
+                ),
+                LobbyMod(
+                    workshop_id="workshop-3",
+                    name="永恒新界-核心",
+                    enabled=True,
+                ),
+            ],
+        )
+        text = format_status(server)
+        self.assertIn("> **模组( 2 )**", text)
+        self.assertIn("> - Show Me (中文)、永恒新界-核心", text)
+        self.assertNotIn("布酱冰箱", text)
 
 
 if __name__ == "__main__":

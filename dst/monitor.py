@@ -1028,6 +1028,15 @@ def format_status(
     else:
         lines.append("> - 无")
 
+    enabled_mods = [mod for mod in server.mods_info if mod.enabled]
+    if enabled_mods:
+        lines.append(f"> **模组( {len(enabled_mods)} )**")
+        mod_names = "、".join(
+            md_escape(mod.name or mod.workshop_id or "未知模组")
+            for mod in enabled_mods
+        )
+        lines.append(f"> - {mod_names}")
+
     if server.addr and server.port:
         direct = f'c_connect("{server.addr}",{server.port})'
         lines.extend(["```lua", direct, "```"])
