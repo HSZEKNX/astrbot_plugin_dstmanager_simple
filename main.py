@@ -201,7 +201,7 @@ class Main(Star):
                     title=view.label if len(rooms) > 1 else None,
                 )
             )
-        yield self._md(event, "\n\n".join(sections))
+        yield self._md(event, "\n\n---\n\n".join(sections))
 
     @filter.command("饥荒玩家", alias={"dst_players"})
     async def cmd_players(self, event: AstrMessageEvent, room: str = ""):
@@ -219,7 +219,7 @@ class Main(Star):
                 token_warning=view.token_warning,
             )
             sections.append(self._section(view.label, text, len(rooms) > 1))
-        yield self._md(event, "\n\n".join(sections))
+        yield self._md(event, "\n\n---\n\n".join(sections))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("饥荒订阅", alias={"dst_subscribe"})
