@@ -789,7 +789,12 @@ def _format_roster_push(text: str) -> str | None:
         if item:
             roster.append(item)
 
-    output = [f"> {action}" for action in actions]
+    output: list[str] = []
+    for action in actions:
+        # 引用行开头的 +/- 会被 Markdown 当成列表标记，转义后按普通符号显示。
+        if action.startswith(("+ ", "- ")):
+            action = "\\" + action
+        output.append(f"> {action}")
     output.extend(f"· {player}" for player in roster)
     return "\n".join(output)
 

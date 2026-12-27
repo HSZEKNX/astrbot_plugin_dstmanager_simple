@@ -666,7 +666,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("**[饥荒·测试服一档 246810]**", messages[0])
         self.assertIn(
-            "\n> + Alice(威尔逊)-KU_alice 进入服务器",
+            "\n> \\+ Alice(威尔逊)-KU_alice 进入服务器",
             messages[0],
         )
         self.assertNotIn("当前在线 1/6**", messages[0])
@@ -1128,7 +1128,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(join, "room"),
             "**[饥荒·room]**\n"
-            "> + Alice(威尔逊)-KU_alice 进入服务器\n"
+            "> \\+ Alice(威尔逊)-KU_alice 进入服务器\n"
             "· Alice(威尔逊)-KU_alice\n"
             "· Bob(WX-78)",
         )
@@ -1141,7 +1141,7 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(leave, "room"),
             "**[饥荒·room]**\n"
-            "> - Bob(WX-78) 离开服务器\n"
+            "> \\- Bob(WX-78) 离开服务器\n"
             "· Alice(威尔逊)-KU_alice",
         )
 
@@ -1157,8 +1157,8 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             tag_message(text, label),
             f"**[饥荒·{label}]**\n"
-            "> + Xue(薇洛) 进入服务器\n"
-            "> - Aymilan(沃利) 离开服务器\n"
+            "> \\+ Xue(薇洛) 进入服务器\n"
+            "> \\- Aymilan(沃利) 离开服务器\n"
             "· 翻斗牛爷爷(沃尔夫冈)\n"
             "· Xue(薇洛)",
         )
