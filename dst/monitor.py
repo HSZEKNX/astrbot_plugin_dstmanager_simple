@@ -918,23 +918,6 @@ def _md_cell(text: str) -> str:
     return md_escape(str(text).replace("|", "｜").replace("\n", " "))
 
 
-def _md_table(
-    headers: list[str],
-    rows: list[list[str]],
-    aligns: list[str] | None = None,
-) -> str:
-    seps = []
-    for i, _header in enumerate(headers):
-        seps.append(aligns[i] if aligns and i < len(aligns) else "---")
-    lines = [
-        "| " + " | ".join(headers) + " |",
-        "| " + " | ".join(seps) + " |",
-    ]
-    for row in rows:
-        lines.append("| " + " | ".join(row) + " |")
-    return "\n".join(lines)
-
-
 def _player_identity(player: LobbyPlayer, prefab_fallback: str = "") -> str:
     name = md_escape(player.name or "未知")
     character = md_escape(character_name(prefab_fallback or player.prefab))
@@ -994,34 +977,6 @@ def _join_leave_line(
 ) -> str:
     action = "进入服务器" if joined else "离开服务器"
     return f"**[饥荒]** {_player_identity(player, prefab_fallback)} **{action}**"
-
-
-def format_online_players(
-    server: LobbyServer | None,
-    *,
-    error: str = "",
-    token_warning: str = "",
-) -> str:
-    """只列出这个房间此刻在线的玩家。"""
-    if error and not server:
-        return f"**当前在线**\n\n{md_escape(error)}"
-    if not server:
-        return f"**当前在线**\n\n{md_escape(error or '还没有查到服务器。')}"
-
-    lines = [
-        f"**当前在线** · {server.player_count}/{server.max_connections or '?'}"
-    ]
-    players = server.real_players
-    if players:
-        lines.append("")
-        lines.extend(_player_list_lines(players))
-    elif server.player_count > 0:
-        lines.extend(["", f"在线 {server.player_count} 人，玩家名单暂不可用。"])
-    else:
-        lines.extend(["", "当前无人在线。"])
-    if token_warning:
-        lines.extend(["", md_escape(token_warning)])
-    return "\n".join(lines)
 
 
 def format_status(

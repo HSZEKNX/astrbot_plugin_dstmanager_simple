@@ -8,23 +8,13 @@ from astrbot.api.star import Context, Star, register
 try:
     from dst.lobby import LobbyClient
     from dst.log import logger
-    from dst.monitor import (
-        MonitorCoordinator,
-        format_online_players,
-        format_status,
-        md_escape,
-    )
+    from dst.monitor import MonitorCoordinator, format_status, md_escape
     from dst.store import PluginStore
     from dst.targets import TargetError, select_targets
 except ImportError:  # AstrBot 把插件当包加载时
     from .dst.lobby import LobbyClient
     from .dst.log import logger
-    from .dst.monitor import (
-        MonitorCoordinator,
-        format_online_players,
-        format_status,
-        md_escape,
-    )
+    from .dst.monitor import MonitorCoordinator, format_status, md_escape
     from .dst.store import PluginStore
     from .dst.targets import TargetError, select_targets
 
@@ -35,16 +25,14 @@ HELP_MARKDOWN = """**饥荒助手**
 | --- | --- | --- |
 | `/帮助`、`/dst_help` | 所有人 | 显示本说明 |
 | `/饥荒状态`、`/dst_status` | 所有人 | 房间状态、当前在线、连接地址和直连代码 |
-| `/饥荒玩家`、`/dst_players` | 所有人 | 只查看当前在线人员 |
 | `/饥荒订阅`、`/dst_subscribe` | 管理员 | 订阅当前群或私聊的进出推送 |
 | `/饥荒取消订阅`、`/dst_unsubscribe` | 管理员 | 取消当前会话推送 |
 
-多房间时，`/饥荒状态` 和 `/饥荒玩家` 可追加序号、IP 或 `IP:端口`；不填则查看全部房间。
+多房间时，`/饥荒状态` 可追加序号、IP 或 `IP:端口`；不填则查看全部房间。
 """
 
 _QUERY_COMMAND_ALIASES = {
     "饥荒状态": ("饥荒状态", "dst_status"),
-    "饥荒玩家": ("饥荒玩家", "dst_players"),
 }
 
 
@@ -173,11 +161,6 @@ class Main(Star):
         )
         return rooms, selected, ""
 
-    def _section(self, label: str, text: str, show_label: bool) -> str:
-        if not show_label:
-            return text
-        return f"### {md_escape(label)}\n\n{text}"
-
     @filter.command("帮助", alias={"饥荒帮助", "dst帮助", "dst_help"})
     async def cmd_help(self, event: AstrMessageEvent):
         """查看饥荒助手可用指令"""
@@ -201,24 +184,6 @@ class Main(Star):
                     title=view.label if len(rooms) > 1 else None,
                 )
             )
-        yield self._md(event, "\n\n---\n\n".join(sections))
-
-    @filter.command("饥荒玩家", alias={"dst_players"})
-    async def cmd_players(self, event: AstrMessageEvent, room: str = ""):
-        """查看当前房间在线人员"""
-        rooms, selected, error = await self._query_selected(
-            event, room, "饥荒玩家"
-        )
-        if error:
-            yield self._md(event, f"**无法查询**\n\n{md_escape(error)}")
-            return
-        sections = []
-        for view in selected:
-            text = format_online_players(
-                view.server,
-                token_warning=view.token_warning,
-            )
-            sections.append(self._section(view.label, text, len(rooms) > 1))
         yield self._md(event, "\n\n---\n\n".join(sections))
 
     @filter.permission_type(filter.PermissionType.ADMIN)

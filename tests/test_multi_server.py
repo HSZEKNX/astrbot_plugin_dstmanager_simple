@@ -63,7 +63,6 @@ from dst.monitor import (  # noqa: E402
     _online_appearance,
     _online_digest,
     _room_key,
-    format_online_players,
     format_status,
     tag_message,
 )
@@ -347,7 +346,8 @@ class CommandAliasTests(unittest.TestCase):
                 commands[name] = aliases
         self.assertIn("dst_status", commands["饥荒状态"])
         self.assertIn("dst_help", commands["帮助"])
-        self.assertIn("dst_players", commands["饥荒玩家"])
+        self.assertNotIn("饥荒玩家", commands)
+        self.assertNotIn("dst_players", {a for aliases in commands.values() for a in aliases})
         self.assertIn("dst_subscribe", commands["饥荒订阅"])
         self.assertIn("dst_unsubscribe", commands["饥荒取消订阅"])
 
@@ -1194,28 +1194,6 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("medal", text)
         self.assertNotIn("棱镜", text)
         self.assertNotIn("有模组", text)
-
-    def test_online_players_shows_only_current_roster(self) -> None:
-        server = LobbyServer(
-            name="room",
-            connected=2,
-            max_connections=6,
-            players=[
-                LobbyPlayer(name="Alice", prefab="wilson", userid="KU_alice"),
-                LobbyPlayer(name="Bob", prefab="wx78"),
-            ],
-        )
-        text = format_online_players(server)
-        self.assertIn("**当前在线** · 2/6", text)
-        self.assertIn("1. Alice(威尔逊)-KU_alice", text)
-        self.assertIn("2. Bob(WX-78)", text)
-        self.assertNotIn("2. Bob(WX-78)-", text)
-        self.assertNotIn("| 序号 | 昵称 | 角色 | KU_ |", text)
-        self.assertNotIn("季节", text)
-
-    def test_online_players_empty_room(self) -> None:
-        server = LobbyServer(name="room", max_connections=6)
-        self.assertIn("当前无人在线", format_online_players(server))
 
 
 if __name__ == "__main__":
