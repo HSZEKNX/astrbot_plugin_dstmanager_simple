@@ -138,9 +138,10 @@ class LobbyClient:
         self._list_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     async def close(self) -> None:
-        if self._session and not self._session.closed:
-            await self._session.close()
+        session = self._session
         self._session = None
+        if session is not None and not session.closed:
+            await session.close()
 
     async def _session_get(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -191,8 +192,9 @@ class LobbyClient:
                         raw = await resp.read()
                     break
                 except _NETWORK_ERRORS as exc:
+                    # 共享会话被多个并发请求复用，不能在这里关闭，否则会误取消
+                    # 同轮其他仍在等待的请求。aiohttp 会自行丢弃坏连接。
                     last_exc = exc
-                    await self.close()
                     if attempt == 0:
                         logger.warning(
                             f"大厅列表超时或请求失败，将重试一次："
@@ -285,12 +287,11 @@ class LobbyClient:
                 json.JSONDecodeError,
             ) as exc:
                 last_error = str(exc)
+                # 同上：不要因单次请求失败关闭共享会话，避免误取消并发请求。
                 logger.warning(
                     f"房间详情请求异常：region={region} row_id={row_id} "
                     f"请求格式={index}/{len(payloads)}：{exc}"
                 )
-                if isinstance(exc, _NETWORK_ERRORS):
-                    await self.close()
                 continue
 
             if isinstance(data, dict) and data.get("error"):

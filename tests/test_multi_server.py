@@ -5,11 +5,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import logging
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -40,11 +42,64 @@ def _stub_missing_dependencies() -> None:
         api = types.ModuleType("astrbot.api")
         quiet = lambda *args, **kwargs: None  # noqa: E731
         api.logger = types.SimpleNamespace(
-            warning=quiet, info=quiet, exception=quiet
+            debug=quiet, warning=quiet, info=quiet, exception=quiet
         )
+        api.AstrBotConfig = dict
         astrbot.api = api
         sys.modules["astrbot"] = astrbot
         sys.modules["astrbot.api"] = api
+
+        event = types.ModuleType("astrbot.api.event")
+
+        class AstrMessageEvent:
+            pass
+
+        class MessageChain:
+            def __init__(self) -> None:
+                self.text = ""
+
+            def message(self, text):
+                self.text = text
+                return self
+
+            def use_markdown(self, flag=True):
+                return self
+
+        class _Filter:
+            class PermissionType:
+                ADMIN = "admin"
+
+            @staticmethod
+            def command(*args, **kwargs):
+                return lambda func: func
+
+            @staticmethod
+            def permission_type(*args, **kwargs):
+                return lambda func: func
+
+        event.AstrMessageEvent = AstrMessageEvent
+        event.MessageChain = MessageChain
+        event.filter = _Filter()
+        api.event = event
+        sys.modules["astrbot.api.event"] = event
+
+        star = types.ModuleType("astrbot.api.star")
+
+        class Context:
+            pass
+
+        class Star:
+            def __init__(self, context=None) -> None:
+                self.context = context
+
+        def register(*args, **kwargs):
+            return lambda cls: cls
+
+        star.Context = Context
+        star.Star = Star
+        star.register = register
+        api.star = star
+        sys.modules["astrbot.api.star"] = star
 
 
 _stub_missing_dependencies()
@@ -71,6 +126,7 @@ from dst.monitor import (  # noqa: E402
 )
 from dst.targets import TargetError, parse_targets, select_targets  # noqa: E402
 from dst.store import PluginStore, Subscription, canonical_umo  # noqa: E402
+from main import Main  # noqa: E402
 
 
 class Store:
@@ -1425,6 +1481,279 @@ class ModeMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(">\n> **模组( 2 )**", text)
         self.assertIn("> - Show Me (中文)、永恒新界-核心", text)
         self.assertNotIn("布酱冰箱", text)
+
+
+_LIST_BODY = json.dumps(
+    {
+        "GET": [
+            {
+                "__rowId": "r1",
+                "name": "room",
+                "__addr": "192.0.2.10",
+                "port": 10999,
+            }
+        ]
+    }
+).encode("utf-8")
+
+
+class _FakeResponse:
+    def __init__(
+        self, body: bytes = b"", status: int = 200, headers=None
+    ) -> None:
+        self.status = status
+        self.headers = headers or {}
+        self._body = body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def read(self) -> bytes:
+        return self._body
+
+    async def text(self) -> str:
+        return self._body.decode("utf-8", errors="replace")
+
+
+class _FakeRequest:
+    def __init__(self, session: "_FakeSession", url: str) -> None:
+        self._session = session
+        self._url = url
+
+    async def __aenter__(self):
+        return await self._session.enter(self._url)
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+class _FakeSession:
+    """模拟共享 aiohttp.ClientSession：close() 会取消所有未完成请求。"""
+
+    def __init__(self, handler) -> None:
+        self.closed = False
+        self.close_calls = 0
+        self._handler = handler
+        self._pending: list[asyncio.Future] = []
+
+    def get(self, url, proxy=None):
+        return _FakeRequest(self, url)
+
+    def post(self, url, json=None, proxy=None, headers=None):
+        return _FakeRequest(self, url)
+
+    async def enter(self, url):
+        return await self._handler(self, url)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
+        for future in self._pending:
+            if not future.done():
+                future.cancel()
+
+
+class _FakeSessionClient(LobbyClient):
+    """固定返回测试用共享会话，避免失败路径回落到真实网络请求。"""
+
+    def __init__(self, session: _FakeSession) -> None:
+        super().__init__()
+        self._fake_session = session
+        self._session = session
+
+    async def _session_get(self):
+        return self._fake_session
+
+
+def _resolve_future(future: asyncio.Future) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
+class SharedSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failing_list_request_does_not_close_shared_session(self) -> None:
+        loop = asyncio.get_running_loop()
+        failing_calls = 0
+
+        async def handler(session, url):
+            nonlocal failing_calls
+            if "ap-east-1" in url:
+                failing_calls += 1
+                raise asyncio.TimeoutError()
+            pending = loop.create_future()
+            session._pending.append(pending)
+            loop.call_later(0.02, _resolve_future, pending)
+            await pending
+            return _FakeResponse(body=_LIST_BODY)
+
+        session = _FakeSession(handler)
+        client = _FakeSessionClient(session)
+        failed, ok = await asyncio.gather(
+            client.fetch_list("ap-east-1", "Steam"),
+            client.fetch_list("ap-southeast-1", "Steam"),
+            return_exceptions=True,
+        )
+        self.assertIsInstance(failed, LobbyError)
+        self.assertEqual(failing_calls, 2)
+        self.assertIsInstance(ok, list)
+        self.assertEqual([server.name for server in ok], ["room"])
+        self.assertEqual(session.close_calls, 0)
+        self.assertFalse(session.closed)
+
+    async def test_failing_detail_request_does_not_close_shared_session(
+        self,
+    ) -> None:
+        calls = 0
+
+        async def handler(session, url):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise asyncio.TimeoutError()
+            return _FakeResponse(
+                body=json.dumps(
+                    {"GET": [{"__rowId": "r1", "name": "room"}]}
+                ).encode("utf-8")
+            )
+
+        session = _FakeSession(handler)
+        client = _FakeSessionClient(session)
+        details = await client.fetch_details("ap-east-1", "r1", "token")
+        self.assertEqual(details["name"], "room")
+        self.assertEqual(calls, 2)
+        self.assertEqual(session.close_calls, 0)
+        self.assertFalse(session.closed)
+
+    async def test_close_is_idempotent(self) -> None:
+        async def handler(session, url):
+            return _FakeResponse()
+
+        session = _FakeSession(handler)
+        client = LobbyClient()
+        client._session = session
+        await client.close()
+        await client.close()
+        self.assertEqual(session.close_calls, 1)
+        self.assertTrue(session.closed)
+        self.assertIsNone(client._session)
+
+
+class _EmptyStore:
+    config_synced = True
+
+    def list_subscription_settings(self):
+        return []
+
+
+class _FakeLobbyClient:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _make_loop_main(monitor) -> Main:
+    instance = Main.__new__(Main)
+    instance.config = {"poll_interval": 15, "subscriptions": []}
+    instance.store = _EmptyStore()
+    instance.monitor = monitor
+    instance._client = _FakeLobbyClient()
+    instance._client_proxy = ""
+    instance._task = None
+    instance._stopping = False
+    return instance
+
+
+class MonitorLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_inner_cancelled_error_does_not_stop_loop(self) -> None:
+        class FlakyMonitor:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.reached_second = asyncio.Event()
+
+            async def poll(self, config, client):
+                self.calls += 1
+                if self.calls == 1:
+                    raise asyncio.CancelledError()
+                self.reached_second.set()
+                return []
+
+        monitor = FlakyMonitor()
+        main = _make_loop_main(monitor)
+        handler = _ListHandler()
+        logger = logging.getLogger("astrbot_plugin_dst")
+        logger.addHandler(handler)
+        real_sleep = asyncio.sleep
+        sleeps = 0
+
+        async def fake_sleep(delay, result=None):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 1:
+                # 第一轮之后让轮询间隔立即通过，好尽快进入第二轮。
+                await real_sleep(0)
+                return result
+            # 第二轮之后的 sleep 挂起，等待测试取消任务。
+            await asyncio.Event().wait()
+
+        try:
+            with mock.patch.object(asyncio, "sleep", fake_sleep):
+                task = asyncio.create_task(main._monitor_loop())
+                try:
+                    await asyncio.wait_for(
+                        monitor.reached_second.wait(), timeout=2
+                    )
+                finally:
+                    main._stopping = True
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+        finally:
+            logger.removeHandler(handler)
+        self.assertEqual(monitor.calls, 2)
+        self.assertTrue(
+            any("非主动取消" in message for message in handler.messages),
+            handler.messages,
+        )
+
+    async def test_terminate_cancels_loop_cleanly(self) -> None:
+        class BlockingMonitor:
+            def __init__(self) -> None:
+                self.started = asyncio.Event()
+
+            async def poll(self, config, client):
+                self.started.set()
+                await asyncio.Event().wait()
+
+        monitor = BlockingMonitor()
+        main = _make_loop_main(monitor)
+        client = main._client
+        handler = _ListHandler()
+        logger = logging.getLogger("astrbot_plugin_dst")
+        logger.addHandler(handler)
+        try:
+            main._task = asyncio.create_task(main._monitor_loop())
+            await asyncio.wait_for(monitor.started.wait(), timeout=2)
+            await main.terminate()
+        finally:
+            logger.removeHandler(handler)
+        self.assertTrue(main._stopping)
+        self.assertIsNone(main._task)
+        self.assertTrue(client.closed)
+        self.assertEqual(handler.messages, [])
 
 
 if __name__ == "__main__":

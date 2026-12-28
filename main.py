@@ -59,9 +59,11 @@ class Main(Star):
         self._client: LobbyClient | None = None
         self._client_proxy = ""
         self._task: asyncio.Task | None = None
+        self._stopping = False
 
     async def initialize(self):
         await self._sync_subscriptions_from_config()
+        self._stopping = False
         self._task = asyncio.create_task(self._monitor_loop())
         interval = max(15, int(self.config.get("poll_interval") or 45))
         threshold = max(1, int(self.config.get("offline_threshold") or 3))
@@ -78,6 +80,7 @@ class Main(Star):
         )
 
     async def terminate(self):
+        self._stopping = True
         if self._task:
             self._task.cancel()
             try:
@@ -209,7 +212,16 @@ class Main(Star):
                         message, getattr(message, "kind", "status")
                     )
             except asyncio.CancelledError:
-                raise
+                task = asyncio.current_task()
+                cancelling = getattr(task, "cancelling", None)
+                if self._stopping or (cancelling is not None and cancelling()):
+                    # 插件卸载或外部主动取消，按预期退出。
+                    raise
+                # 并发请求等内部流程误抛的取消信号不能让监测任务静默死亡。
+                logger.warning(
+                    f"监测任务在第 {round_no} 轮收到非主动取消信号，"
+                    "记录后继续下一轮轮询"
+                )
             except Exception as exc:
                 logger.exception(f"饥荒监测循环异常：{exc}")
             await asyncio.sleep(interval)
