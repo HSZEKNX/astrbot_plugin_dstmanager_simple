@@ -43,6 +43,21 @@ _SUBSCRIBE_MODES = {
     "玩家进出": ("join", "玩家进出", False, True),
 }
 
+# 单轮查询 / 推送的最长等待秒数。超过就放弃这一轮，避免请求挂死时监测循环永久停摆。
+ROUND_TIMEOUT_MIN = 180
+# 关闭旧大厅客户端的等待上限，超时直接丢弃，避免被挂死的请求拖住。
+CLIENT_CLOSE_TIMEOUT = 5
+
+
+def _swallow_task_exception(task: asyncio.Task) -> None:
+    """被放弃的任务稍后报错时取走异常，避免 asyncio 打印未处理异常。"""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
+
 
 @register(
     "astrbot_plugin_dst",
@@ -192,6 +207,52 @@ class Main(Star):
             )
         return self._client
 
+    async def _guarded(
+        self,
+        coro,
+        timeout: float,
+        label: str,
+        default,
+        *,
+        reset_client: bool = False,
+    ):
+        """限时执行；超时后放弃任务并继续，不等它返回。
+
+        挂死的请求可能卡在无法取消的系统调用里，wait_for 会一直等取消生效，
+        所以这里用 asyncio.wait，超时后直接丢弃任务。
+        """
+        task = asyncio.create_task(coro)
+        task.add_done_callback(_swallow_task_exception)
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=timeout)
+        except BaseException:
+            task.cancel()
+            raise
+        if task in done:
+            return task.result()
+        task.cancel()
+        logger.warning(f"{label}超过 {timeout:.0f} 秒仍未返回，已放弃本轮")
+        if reset_client:
+            await self._reset_client()
+        return default
+
+    async def _reset_client(self) -> None:
+        """丢弃可能已经挂死的大厅客户端：新建实例才有全新的会话和地区锁。"""
+        client = self._client
+        self._client = None
+        self._client_proxy = ""
+        if client is None:
+            return
+        closer = asyncio.create_task(client.close())
+        closer.add_done_callback(_swallow_task_exception)
+        try:
+            await asyncio.wait({closer}, timeout=CLIENT_CLOSE_TIMEOUT)
+        except Exception as exc:
+            logger.warning(f"关闭旧大厅客户端失败：{exc}")
+        if not closer.done():
+            closer.cancel()
+            logger.warning("旧大厅客户端关闭超时，已直接丢弃")
+
     async def _monitor_loop(self):
         round_no = 0
         while True:
@@ -204,12 +265,20 @@ class Main(Star):
                 except Exception as exc:
                     logger.warning(f"同步订阅配置失败：{exc}")
                 logger.debug(f"开始第 {round_no} 轮轮询")
-                messages = await self.monitor.poll(
-                    self.config, await self._ensure_client()
+                budget = max(ROUND_TIMEOUT_MIN, interval * 4)
+                messages = await self._guarded(
+                    self.monitor.poll(self.config, await self._ensure_client()),
+                    budget,
+                    f"第 {round_no} 轮轮询",
+                    [],
+                    reset_client=True,
                 )
                 for message in messages:
-                    await self._broadcast(
-                        message, getattr(message, "kind", "status")
+                    await self._guarded(
+                        self._broadcast(message, getattr(message, "kind", "status")),
+                        budget,
+                        f"第 {round_no} 轮推送",
+                        None,
                     )
             except asyncio.CancelledError:
                 task = asyncio.current_task()

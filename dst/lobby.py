@@ -33,6 +33,10 @@ REGIONS = ("ap-east-1", "ap-southeast-1", "us-east-1", "eu-central-1")
 LIST_URL = "https://lobby-v2-cdn.klei.com/{region}-{platform}.json.gz"
 DETAIL_URL = "https://lobby-v2-{region}.klei.com/lobby/read"
 
+# 单轮里最多容忍几个地区连续失败，超过就放弃本轮其余地区。
+# 网络异常时逐个地区重试会把单轮耗时拉到十几分钟，监测循环看起来像停了。
+MAX_REGION_FAILURES = 2
+
 # DNS 解析专用线程池的线程数。卡死的 getaddrinfo 不会归还线程，
 # 限定上限可以避免它占满进程默认线程池、拖垮其他组件。
 DNS_POOL_WORKERS = 4
@@ -138,6 +142,27 @@ class LobbyError(Exception):
     """大厅请求或解析失败。"""
 
 
+# 同轮缓存：成功存房间列表，失败存 LobbyError，避免同轮其他规则重复重试同一地区。
+LobbyCache = dict[tuple[str, str], "list[LobbyServer] | LobbyError"]
+
+
+def _cached_list(cached: "list[LobbyServer] | LobbyError") -> list[LobbyServer]:
+    """读取同轮缓存；命中失败记录时直接抛错，不再重新下载。"""
+    if isinstance(cached, LobbyError):
+        raise LobbyError(str(cached))
+    return cached
+
+
+def _remember_failure(
+    cache: LobbyCache | None, cache_key: tuple[str, str], message: str
+) -> LobbyError:
+    """把本轮失败写进缓存，并返回要抛出的异常。"""
+    error = LobbyError(message)
+    if cache is not None:
+        cache[cache_key] = error
+    return error
+
+
 class _PooledLoop:
     """把 loop.getaddrinfo 换成走独立线程池，其余方法透传给真实事件循环。
 
@@ -216,16 +241,16 @@ class LobbyClient:
         self,
         region: str,
         platform: str,
-        cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
+        cache: LobbyCache | None = None,
     ) -> list[LobbyServer]:
         cache_key = (region, platform)
         if cache is not None and cache_key in cache:
-            return cache[cache_key]
+            return _cached_list(cache[cache_key])
 
         lock = self._list_locks.setdefault(cache_key, asyncio.Lock())
         async with lock:
             if cache is not None and cache_key in cache:
-                return cache[cache_key]
+                return _cached_list(cache[cache_key])
             url = LIST_URL.format(region=region, platform=platform)
             raw: bytes | None = None
             last_exc: BaseException | None = None
@@ -247,8 +272,10 @@ class LobbyClient:
                                 f"大厅列表请求失败：HTTP {resp.status}"
                                 f"（{region}/{platform}，{url}{hint}）{detail}"
                             )
-                            raise LobbyError(
-                                f"大厅列表 HTTP {resp.status}（{region}）{detail}"
+                            raise _remember_failure(
+                                cache,
+                                cache_key,
+                                f"大厅列表 HTTP {resp.status}（{region}）{detail}",
                             )
                         raw = await resp.read()
                     break
@@ -265,23 +292,29 @@ class LobbyClient:
                     logger.warning(
                         f"大厅列表请求最终失败：{region}/{platform}：{exc}"
                     )
-                    raise LobbyError(f"大厅列表超时或请求失败：{exc}") from exc
+                    raise _remember_failure(
+                        cache, cache_key, f"大厅列表超时或请求失败：{exc}"
+                    ) from exc
             if raw is None:
-                raise LobbyError(f"大厅列表超时或请求失败：{last_exc}") from last_exc
+                raise _remember_failure(
+                    cache, cache_key, f"大厅列表超时或请求失败：{last_exc}"
+                ) from last_exc
 
             text = _decode_maybe_gzip(raw)
             try:
                 payload = json.loads(text)
             except json.JSONDecodeError as exc:
                 logger.warning(f"大厅列表不是合法 JSON（{region}/{platform}）：{exc}")
-                raise LobbyError(f"大厅列表不是合法 JSON：{exc}") from exc
+                raise _remember_failure(
+                    cache, cache_key, f"大厅列表不是合法 JSON：{exc}"
+                ) from exc
 
             rows = payload.get("GET", payload) if isinstance(payload, dict) else payload
             if not isinstance(rows, list):
                 logger.warning(
                     f"大厅列表格式异常（{region}/{platform}）：{_snippet(text)}"
                 )
-                raise LobbyError("大厅列表格式异常")
+                raise _remember_failure(cache, cache_key, "大厅列表格式异常")
 
             servers: list[LobbyServer] = []
             for item in rows:
@@ -392,7 +425,7 @@ class LobbyClient:
         platform: str,
         ip: str,
         port: int,
-        cache: dict[tuple[str, str], list[LobbyServer]] | None = None,
+        cache: LobbyCache | None = None,
     ) -> tuple[list[LobbyServer], str]:
         """按 IP + 端口找出所有匹配房间；auto 地区会汇总所有地区。
 
@@ -407,14 +440,22 @@ class LobbyClient:
         collected: list[LobbyServer] = []
         last_error: Exception | None = None
         primary_ok = False
+        failures = 0
         for current in regions:
             is_primary = region != "auto" and current == region
             try:
                 servers = await self.fetch_list(current, platform, cache=cache)
             except LobbyError as exc:
                 last_error = last_error or exc
+                failures += 1
                 logger.warning(f"查询大厅 {current} 失败：{exc}")
+                if failures >= MAX_REGION_FAILURES:
+                    logger.warning(
+                        f"连续 {failures} 个地区查询失败，放弃本轮其余地区"
+                    )
+                    break
                 continue
+            failures = 0
             if is_primary:
                 primary_ok = True
             matched = match_servers(servers, ip=ip, port=port)

@@ -67,7 +67,7 @@ class FetchResult:
     token_warning: str = ""
 
 
-LobbyCache = dict[tuple[str, str], list[LobbyServer]]
+LobbyCache = dict[tuple[str, str], "list[LobbyServer] | LobbyError"]
 
 
 # 角色没读到时最多等几轮再推“进入”。45 秒一轮，默认再等两轮。
