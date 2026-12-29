@@ -2,6 +2,13 @@
 
 本文件格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- 大厅请求的 DNS 解析改用插件专用线程池（4 个线程），不再占用事件循环默认线程池；解析卡死时只会耗尽本插件自己的解析线程，不会拖垮进程内其他组件。
+- 关闭大厅客户端时不再等待卡死的解析线程，避免 `close()` 被拖住；aiohttp 解析器接口不兼容时自动回退默认解析器并记录警告。
+
 ## [v1.7.3] - 2026-12-27
 
 ### Added

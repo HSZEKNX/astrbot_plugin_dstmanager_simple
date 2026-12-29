@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gzip
 import json
 import re
+import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +32,10 @@ def _snippet(text: str, secret: str = "", limit: int = 200) -> str:
 REGIONS = ("ap-east-1", "ap-southeast-1", "us-east-1", "eu-central-1")
 LIST_URL = "https://lobby-v2-cdn.klei.com/{region}-{platform}.json.gz"
 DETAIL_URL = "https://lobby-v2-{region}.klei.com/lobby/read"
+
+# DNS 解析专用线程池的线程数。卡死的 getaddrinfo 不会归还线程，
+# 限定上限可以避免它占满进程默认线程池、拖垮其他组件。
+DNS_POOL_WORKERS = 4
 
 # Klei 的 KU_ 是 Base64URL 风格，可能带下划线和连字符。
 KU_ID = r"KU_[A-Za-z0-9_-]+"
@@ -131,24 +138,78 @@ class LobbyError(Exception):
     """大厅请求或解析失败。"""
 
 
+class _PooledLoop:
+    """把 loop.getaddrinfo 换成走独立线程池，其余方法透传给真实事件循环。
+
+    只替换「用哪个线程池」，解析结果仍由 aiohttp 自己的解析器格式化，
+    因此兼容不同 aiohttp 版本的返回值。
+    """
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, executor: ThreadPoolExecutor
+    ) -> None:
+        self.__dict__["_real_loop"] = loop
+        self.__dict__["_executor"] = executor
+
+    def getaddrinfo(self, host, port, **kwargs):
+        loop = self.__dict__["_real_loop"]
+        executor = self.__dict__["_executor"]
+        return loop.run_in_executor(
+            executor, functools.partial(socket.getaddrinfo, host, port, **kwargs)
+        )
+
+    def __getattr__(self, name: str):
+        return getattr(self.__dict__["_real_loop"], name)
+
+
 class LobbyClient:
     def __init__(self, proxy: str = "") -> None:
         self._proxy = proxy.strip() or None
         self._session: aiohttp.ClientSession | None = None
         self._list_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._dns_executor: ThreadPoolExecutor | None = None
 
     async def close(self) -> None:
         session = self._session
         self._session = None
         if session is not None and not session.closed:
             await session.close()
+        self._shutdown_dns_pool()
+
+    def _shutdown_dns_pool(self) -> None:
+        executor = self._dns_executor
+        self._dns_executor = None
+        if executor is None:
+            return
+        # 卡死的解析线程不会归还，shutdown 不能等待，否则 close() 会被拖住。
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    def _build_connector(self):
+        """给会话装上使用独立线程池的 DNS 解析器；不可用时回退默认解析器。"""
+        executor = ThreadPoolExecutor(
+            max_workers=DNS_POOL_WORKERS, thread_name_prefix="dst-dns"
+        )
+        try:
+            resolver = aiohttp.resolver.ThreadedResolver(
+                _PooledLoop(asyncio.get_running_loop(), executor)
+            )
+            connector = aiohttp.TCPConnector(resolver=resolver)
+        except (AttributeError, TypeError) as exc:
+            logger.warning(f"无法启用独立 DNS 线程池，回退到默认解析器：{exc}")
+            executor.shutdown(wait=False, cancel_futures=True)
+            return None
+        self._dns_executor = executor
+        logger.debug(f"已启用独立 DNS 线程池：{DNS_POOL_WORKERS} 个线程")
+        return connector
 
     async def _session_get(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             timeout = aiohttp.ClientTimeout(
                 total=90, connect=20, sock_connect=20, sock_read=60
             )
-            self._session = aiohttp.ClientSession(timeout=timeout)
+            self._session = aiohttp.ClientSession(
+                timeout=timeout, connector=self._build_connector()
+            )
         return self._session
 
     async def fetch_list(
