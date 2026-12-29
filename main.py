@@ -59,6 +59,12 @@ def _swallow_task_exception(task: asyncio.Task) -> None:
         pass
 
 
+def _preview(text: str, limit: int = 60) -> str:
+    """把推送正文压成单行短文本，便于复盘核对当时发了什么。"""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
 @register(
     "astrbot_plugin_dst",
     "Kur0Ai1uro",
@@ -231,7 +237,10 @@ class Main(Star):
         if task in done:
             return task.result()
         task.cancel()
-        logger.warning(f"{label}超过 {timeout:.0f} 秒仍未返回，已放弃本轮")
+        logger.warning(
+            f"{label}超过 {timeout:.0f} 秒仍未返回，已放弃本轮"
+            f"（{'同时重建大厅客户端' if reset_client else '保留当前客户端'}）"
+        )
         if reset_client:
             await self._reset_client()
         return default
@@ -252,6 +261,8 @@ class Main(Star):
         if not closer.done():
             closer.cancel()
             logger.warning("旧大厅客户端关闭超时，已直接丢弃")
+        else:
+            logger.info("旧大厅客户端已关闭，下一轮将新建会话与地区锁")
 
     async def _monitor_loop(self):
         round_no = 0
@@ -298,13 +309,16 @@ class Main(Star):
     async def _broadcast(self, text: str, kind: str = "status"):
         sessions = self.store.list_subscription_settings()
         if not sessions:
-            logger.debug("有推送消息，但没有已订阅的会话，跳过发送")
+            logger.info(
+                f"有推送消息（类型={kind}）但没有已订阅的会话，跳过发送："
+                f"{_preview(text)}"
+            )
             return
+        sent = skipped = failed = 0
         for sub in sessions:
             if not sub.wants(kind):
-                logger.debug(
-                    f"订阅会话不接收此类推送（{kind}）：{sub.target}"
-                )
+                logger.info(f"订阅会话不接收此类推送（{kind}）：{sub.target}")
+                skipped += 1
                 continue
             umo = sub.target
             try:
@@ -312,13 +326,27 @@ class Main(Star):
                 chain = MessageChain().message(text)
                 if hasattr(chain, "use_markdown"):
                     chain.use_markdown(True)
-                sent = await self.context.send_message(umo, chain)
-                if sent is False:
+                result = await self.context.send_message(umo, chain)
+                if result is False:
                     logger.warning(f"订阅会话没有对应的消息平台，推送被跳过：{umo}")
+                    failed += 1
                 else:
-                    logger.debug(f"已推送消息到订阅会话：{umo}")
+                    logger.info(
+                        f"已推送消息到订阅会话：{umo}（类型={kind}，"
+                        f"send_message 返回={_preview(repr(result), 40)}）："
+                        f"{_preview(text)}"
+                    )
+                    sent += 1
             except Exception as exc:
-                logger.warning(f"向订阅会话推送失败：{umo}：{exc}")
+                logger.warning(
+                    f"向订阅会话推送失败：{umo}："
+                    f"{type(exc).__name__}：{exc}"
+                )
+                failed += 1
+        logger.info(
+            f"推送完成（类型={kind}）：成功 {sent}，跳过 {skipped}，失败 {failed}，"
+            f"订阅会话 {len(sessions)} 个"
+        )
 
     def _command_arg(self, event: AstrMessageEvent, first: str, names) -> str:
         raw = (getattr(event, "message_str", "") or "").strip()

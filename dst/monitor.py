@@ -665,8 +665,14 @@ class MonitorCoordinator:
                 del self.rule_rooms[key]
 
         cache: LobbyCache = {}
+        discover_started = time.monotonic()
         rooms, rule_matches, failed, _ = await self._discover(
             targets, client, cache
+        )
+        discover_ms = (time.monotonic() - discover_started) * 1000
+        logger.info(
+            f"轮询·大厅发现：规则 {len(targets)} 条，匹配房间 {len(rooms)} 个，"
+            f"失败规则 {len(failed)} 条，耗时 {discover_ms:.0f}ms"
         )
         for key, room_keys in rule_matches.items():
             self.rule_rooms.setdefault(key, set()).update(room_keys)
@@ -734,9 +740,13 @@ class MonitorCoordinator:
                     return [], str(exc)
             return texts, ""
 
+        detail_started = time.monotonic()
         results = await asyncio.gather(*(update_room(room) for room in rooms))
+        detail_ms = (time.monotonic() - detail_started) * 1000
+        detail_failed = 0
         for room, (texts, error) in zip(rooms, results):
             if error:
+                detail_failed += 1
                 continue
             if many:
                 texts = [_tag_push(text, room.label) for text in texts]
@@ -744,7 +754,9 @@ class MonitorCoordinator:
         elapsed = (time.monotonic() - started) * 1000
         logger.info(
             f"轮询完成：匹配房间 {len(rooms)} 个，失败规则 {len(failed)} 条，"
-            f"生成推送 {len(messages)} 条，耗时 {elapsed:.0f}ms"
+            f"详情失败 {detail_failed} 个，生成推送 {len(messages)} 条，"
+            f"耗时 {elapsed:.0f}ms"
+            f"（大厅发现 {discover_ms:.0f}ms，房间详情 {detail_ms:.0f}ms）"
         )
         if len(failed) < len(targets):
             # 启动首轮只要不是全部规则失败，就算完成基线；之后新上线的房间要推送。

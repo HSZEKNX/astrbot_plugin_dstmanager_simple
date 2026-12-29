@@ -20,6 +20,30 @@ from .log import logger
 _NETWORK_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError)
 
 
+def _error_stage(exc: BaseException) -> str:
+    """把网络异常归类到阶段，便于复盘定位卡在哪一步。"""
+    name = type(exc).__name__
+    if "DNS" in name:
+        return "DNS 解析"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "Timeout" in name:
+        return "超时"
+    if "Connector" in name:
+        return "建立连接"
+    if "Payload" in name or "Response" in name:
+        return "读取响应"
+    return "其他"
+
+
+def _swallow_task_result(task: asyncio.Task) -> None:
+    """被放弃的任务稍后报错时取走异常，避免 asyncio 打印未处理异常。"""
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        pass
+
+
 def _snippet(text: str, secret: str = "", limit: int = 200) -> str:
     """把响应体压成单行短文本用于日志和错误提示，并抹掉 Token。"""
     cleaned = " ".join(str(text or "").split())
@@ -40,6 +64,9 @@ MAX_REGION_FAILURES = 2
 # DNS 解析专用线程池的线程数。卡死的 getaddrinfo 不会归还线程，
 # 限定上限可以避免它占满进程默认线程池、拖垮其他组件。
 DNS_POOL_WORKERS = 4
+
+# 新建会话时自检解析器的最长等待秒数，超时直接放弃，避免自检拖住建会话。
+DNS_SELF_CHECK_TIMEOUT = 5
 
 # Klei 的 KU_ 是 Base64URL 风格，可能带下划线和连字符。
 KU_ID = r"KU_[A-Za-z0-9_-]+"
@@ -146,9 +173,14 @@ class LobbyError(Exception):
 LobbyCache = dict[tuple[str, str], "list[LobbyServer] | LobbyError"]
 
 
-def _cached_list(cached: "list[LobbyServer] | LobbyError") -> list[LobbyServer]:
+def _cached_list(
+    cached: "list[LobbyServer] | LobbyError", cache_key: tuple[str, str]
+) -> list[LobbyServer]:
     """读取同轮缓存；命中失败记录时直接抛错，不再重新下载。"""
     if isinstance(cached, LobbyError):
+        logger.info(
+            f"命中同轮失败缓存，不再重复下载：{cache_key[0]}/{cache_key[1]}"
+        )
         raise LobbyError(str(cached))
     return cached
 
@@ -175,8 +207,11 @@ class _PooledLoop:
     ) -> None:
         self.__dict__["_real_loop"] = loop
         self.__dict__["_executor"] = executor
+        # 自检用：记录有多少次解析真的走了本线程池。
+        self.__dict__["calls"] = 0
 
     def getaddrinfo(self, host, port, **kwargs):
+        self.__dict__["calls"] += 1
         loop = self.__dict__["_real_loop"]
         executor = self.__dict__["_executor"]
         return loop.run_in_executor(
@@ -209,23 +244,60 @@ class LobbyClient:
         # 卡死的解析线程不会归还，shutdown 不能等待，否则 close() 会被拖住。
         executor.shutdown(wait=False, cancel_futures=True)
 
-    def _build_connector(self):
+    async def _build_connector(self):
         """给会话装上使用独立线程池的 DNS 解析器；不可用时回退默认解析器。"""
         executor = ThreadPoolExecutor(
             max_workers=DNS_POOL_WORKERS, thread_name_prefix="dst-dns"
         )
+        pool = _PooledLoop(asyncio.get_running_loop(), executor)
         try:
-            resolver = aiohttp.resolver.ThreadedResolver(
-                _PooledLoop(asyncio.get_running_loop(), executor)
-            )
+            resolver = aiohttp.resolver.ThreadedResolver(pool)
             connector = aiohttp.TCPConnector(resolver=resolver)
         except (AttributeError, TypeError) as exc:
-            logger.warning(f"无法启用独立 DNS 线程池，回退到默认解析器：{exc}")
+            logger.warning(
+                f"无法启用独立 DNS 线程池，回退到默认解析器："
+                f"{type(exc).__name__}：{exc}"
+            )
             executor.shutdown(wait=False, cancel_futures=True)
             return None
         self._dns_executor = executor
-        logger.debug(f"已启用独立 DNS 线程池：{DNS_POOL_WORKERS} 个线程")
+        await self._verify_dns_pool(resolver, pool)
         return connector
+
+    async def _verify_dns_pool(self, resolver, pool: _PooledLoop) -> None:
+        """自检解析器是否真的走专用线程池，不走则隔离会静默失效。
+
+        探针本身也可能卡住，而查询指令这条路径没有超时护栏，
+        所以自检必须限时并直接放弃，不能拖住建会话。
+        """
+        before = pool.calls
+        task = asyncio.create_task(resolver.resolve("localhost", 0))
+        task.add_done_callback(_swallow_task_result)
+        done, _pending = await asyncio.wait(
+            {task}, timeout=DNS_SELF_CHECK_TIMEOUT
+        )
+        if task not in done:
+            task.cancel()
+            logger.warning(
+                f"DNS 线程池自检超时（{DNS_SELF_CHECK_TIMEOUT} 秒），已放弃"
+            )
+            return
+        try:
+            task.result()
+        except Exception as exc:
+            logger.warning(
+                f"DNS 线程池自检未能完成：{type(exc).__name__}：{exc}"
+            )
+            return
+        if pool.calls == before:
+            logger.warning(
+                "DNS 线程池自检失败：解析器没有经过专用线程池，"
+                "卡死的解析仍会占用进程默认线程池"
+            )
+        else:
+            logger.info(
+                f"已启用独立 DNS 线程池：{DNS_POOL_WORKERS} 个线程，自检通过"
+            )
 
     async def _session_get(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -233,7 +305,7 @@ class LobbyClient:
                 total=90, connect=20, sock_connect=20, sock_read=60
             )
             self._session = aiohttp.ClientSession(
-                timeout=timeout, connector=self._build_connector()
+                timeout=timeout, connector=await self._build_connector()
             )
         return self._session
 
@@ -245,12 +317,12 @@ class LobbyClient:
     ) -> list[LobbyServer]:
         cache_key = (region, platform)
         if cache is not None and cache_key in cache:
-            return _cached_list(cache[cache_key])
+            return _cached_list(cache[cache_key], cache_key)
 
         lock = self._list_locks.setdefault(cache_key, asyncio.Lock())
         async with lock:
             if cache is not None and cache_key in cache:
-                return _cached_list(cache[cache_key])
+                return _cached_list(cache[cache_key], cache_key)
             url = LIST_URL.format(region=region, platform=platform)
             raw: bytes | None = None
             last_exc: BaseException | None = None
@@ -258,6 +330,7 @@ class LobbyClient:
             started = time.monotonic()
             for attempt in range(2):
                 session = await self._session_get()
+                attempt_started = time.monotonic()
                 try:
                     async with session.get(url, proxy=self._proxy) as resp:
                         if resp.status != 200:
@@ -283,14 +356,18 @@ class LobbyClient:
                     # 共享会话被多个并发请求复用，不能在这里关闭，否则会误取消
                     # 同轮其他仍在等待的请求。aiohttp 会自行丢弃坏连接。
                     last_exc = exc
+                    attempt_ms = (time.monotonic() - attempt_started) * 1000
                     if attempt == 0:
                         logger.warning(
                             f"大厅列表超时或请求失败，将重试一次："
-                            f"{region}/{platform}：{exc}"
+                            f"{region}/{platform}：阶段={_error_stage(exc)} "
+                            f"类型={type(exc).__name__} 耗时={attempt_ms:.0f}ms：{exc}"
                         )
                         continue
                     logger.warning(
-                        f"大厅列表请求最终失败：{region}/{platform}：{exc}"
+                        f"大厅列表请求最终失败：{region}/{platform}："
+                        f"阶段={_error_stage(exc)} 类型={type(exc).__name__} "
+                        f"耗时={attempt_ms:.0f}ms：{exc}"
                     )
                     raise _remember_failure(
                         cache, cache_key, f"大厅列表超时或请求失败：{exc}"
@@ -366,10 +443,12 @@ class LobbyClient:
                         retry_after = resp.headers.get("Retry-After") or ""
                         hint = f"，Retry-After={retry_after}" if retry_after else ""
                         detail = f"：{body}" if body else ""
+                        status_ms = (time.monotonic() - started) * 1000
                         logger.warning(
                             f"房间详情请求失败：HTTP {resp.status}"
                             f"（region={region} row_id={row_id} "
-                            f"请求格式={index}/{len(payloads)}{hint}）{detail}"
+                            f"请求格式={index}/{len(payloads)}{hint}，"
+                            f"耗时={status_ms:.0f}ms）{detail}"
                         )
                         last_error = f"大厅详情 HTTP {resp.status}{detail}"
                         continue
@@ -381,10 +460,13 @@ class LobbyClient:
                 json.JSONDecodeError,
             ) as exc:
                 last_error = str(exc)
+                failed_ms = (time.monotonic() - started) * 1000
                 # 同上：不要因单次请求失败关闭共享会话，避免误取消并发请求。
                 logger.warning(
                     f"房间详情请求异常：region={region} row_id={row_id} "
-                    f"请求格式={index}/{len(payloads)}：{exc}"
+                    f"请求格式={index}/{len(payloads)}："
+                    f"阶段={_error_stage(exc)} 类型={type(exc).__name__} "
+                    f"耗时={failed_ms:.0f}ms：{exc}"
                 )
                 continue
 
